@@ -41,7 +41,8 @@ namespace presence {
   void on_mqtt_connect();
 
   // ---- Web UI hooks ------------------------------------------------------
-  // Slots = the local 9-entry radial-picker palette. Not synced.
+  // Slots = the 9-entry radial-picker palette. Shared across the pair via
+  // the retained `slots` topic; last writer wins.
   String slots_json();
   bool   apply_slots_json(const String& body);
 

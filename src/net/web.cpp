@@ -274,7 +274,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <div class="card-label">Palette (radial picker — local)</div>
+  <div class="card-label">Palette (radial picker — shared)</div>
   <div id="slots" class="slots"></div>
 </div>
 

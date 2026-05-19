@@ -326,6 +326,10 @@ static void publish_my_activity() {
        s_my_activity.name, ok ? "ok" : "FAIL");
 }
 
+// Forward decl — defined below, used by apply_slots_array() when a local
+// edit needs to propagate to the partner.
+static void publish_slots();
+
 // ---- pre-sync tap promotion ----
 // Called from tick() once the clock crosses the sanity floor. Anchors the
 // pending pre-sync tap to a real epoch and republishes it so the partner
@@ -415,7 +419,10 @@ static String build_slots_json() {
   return out;
 }
 
-static bool apply_slots_array(JsonArray arr) {
+// `republish` controls whether a local edit propagates over MQTT. True for
+// web-UI commits (so the partner sees the new palette); false for inbound
+// retained-MQTT applies (to avoid an echo loop).
+static bool apply_slots_array(JsonArray arr, bool republish) {
   if (arr.size() != (size_t)ACTIVITY_COUNT) return false;
   for (int i = 0; i < ACTIVITY_COUNT; i++) {
     JsonObject o = arr[i];
@@ -446,8 +453,19 @@ static bool apply_slots_array(JsonArray arr) {
   if (any) {
     prefs::slots_blob_set(build_slots_json());
     s_dirty = true;
+    if (republish) publish_slots();
   }
   return true;
+}
+
+static void publish_slots() {
+  if (!mqtt_bus::is_connected()) return;
+  const String body = build_slots_json();
+  // Shared topic — no DID suffix; broker's retained value is the source of
+  // truth across the pair. Last writer wins.
+  const String t = mqtt_bus::topic("slots");
+  const bool ok = mqtt_bus::publish(t.c_str(), body.c_str(), /*retain=*/true);
+  plog("pub slots %ub %s", (unsigned)body.length(), ok ? "ok" : "FAIL");
 }
 
 static void load_slots() {
@@ -1312,12 +1330,14 @@ void on_mqtt(const String& topic, const String& payload) {
   const String act_pref   = mqtt_bus::topic("activity/");
   const String hb_pref    = mqtt_bus::topic("heartbeat/");
   const String pres_pref  = mqtt_bus::topic("presence/");
+  const String slots_topic = mqtt_bus::topic("slots");
 
   const bool is_touch = topic.startsWith(touch_pref);
   const bool is_act   = topic.startsWith(act_pref);
   const bool is_hb    = topic.startsWith(hb_pref);
   const bool is_pres  = topic.startsWith(pres_pref);
-  if (!is_touch && !is_act && !is_hb && !is_pres) return;
+  const bool is_slots = (topic == slots_topic);
+  if (!is_touch && !is_act && !is_hb && !is_pres && !is_slots) return;
 
   if (is_hb) {
     const String from = topic.substring(hb_pref.length());
@@ -1358,6 +1378,18 @@ void on_mqtt(const String& topic, const String& payload) {
     return;
   }
 
+  if (is_slots) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload)) return;
+    if (!doc.is<JsonArray>()) return;
+    if (apply_slots_array(doc.as<JsonArray>(), /*republish=*/false)) {
+      plog("rx slots applied");
+    } else {
+      plog("rx slots REJECTED");
+    }
+    return;
+  }
+
   if (is_act) {
     const String from = topic.substring(act_pref.length());
     if (from == mqtt_bus::device_id()) return;
@@ -1392,8 +1424,11 @@ void on_mqtt_connect() {
   mqtt_bus::subscribe(mqtt_bus::topic("activity/+").c_str());
   mqtt_bus::subscribe(mqtt_bus::topic("heartbeat/+").c_str());
   mqtt_bus::subscribe(mqtt_bus::topic("presence/+").c_str());
+  mqtt_bus::subscribe(mqtt_bus::topic("slots").c_str());
   plog("mqtt connected; subs sent");
-  // Republish our retained state so a fresh broker picks us up.
+  // Republish our retained per-device state so a fresh broker picks us up.
+  // Slots are deliberately NOT republished — the broker's retained value
+  // (from whoever wrote last across the pair) is the source of truth.
   if (s_my_touch_ts != 0) publish_touch(s_my_touch_ts);
   publish_my_activity();
 }
@@ -1405,7 +1440,7 @@ bool   apply_slots_json(const String& body) {
   JsonDocument doc;
   if (deserializeJson(doc, body)) return false;
   if (!doc.is<JsonArray>()) return false;
-  return apply_slots_array(doc.as<JsonArray>());
+  return apply_slots_array(doc.as<JsonArray>(), /*republish=*/true);
 }
 
 String activity_json() { return build_my_activity_json(); }
