@@ -62,8 +62,10 @@ static constexpr uint32_t CELEBRATION_DUR_MS    = 1500;
 static constexpr int      CELEBRATION_MAX_R     = 145;
 static constexpr int      CELEBRATION_RIPPLES   = 3;
 
-// Idle ladder
-static constexpr uint32_t IDLE_CLOCK_MS       = 60u  * 1000u;   // 1 min
+// Idle threshold — after this long with no input, the cube screensaver
+// takes over. The intermediate "idle clock" tier from sync-dial is gone;
+// the streak counter above the centre icon is now the persistent ambient
+// signal so a static dial face is informative enough on its own.
 static constexpr uint32_t IDLE_SCREENSAVER_MS = 5u * 60u * 1000u; // 5 min
 
 // While the dial isn't idle, mark dirty every 5 s so the slow decay shows
@@ -220,6 +222,24 @@ static int      s_tap_pulse_x        = CX;
 static int      s_tap_pulse_y        = CY;
 static uint16_t s_tap_pulse_color    = 0xFFFF;
 
+// Partner-activity "you have a new thing to look at" indicator. Set true
+// when an inbound activity actually changes the triple; cleared on the
+// next local tap. Drawn as a slow breathing halo around the centre icon.
+static bool s_partner_pulse_active = false;
+
+// Streak — number of contiguous 24-hour periods during which BOTH bars
+// have stayed non-zero (strict: either bar hitting 0 resets). Anchored
+// to the epoch second when the current run began; 0 = no current streak.
+// Persisted to NVS so power loss / OTA / wifi blips don't reset it.
+static uint32_t s_streak_start_ts = 0;
+
+// Acknowledgement state for the mini self-activity icon below the centre.
+// false = I've published an activity since partner's last touch (so they
+// haven't acknowledged the current icon yet); true = they have touched
+// since I last changed my activity. Drives the icon's colour: vibrant
+// when unacknowledged, faded grey once they've seen it.
+static bool s_mini_acknowledged = false;
+
 // Status dot
 enum StatusState : uint8_t { STATUS_RED = 0, STATUS_ORANGE = 1, STATUS_GREEN = 2 };
 static StatusState s_status_last         = STATUS_RED;
@@ -297,6 +317,15 @@ static uint8_t compute_my_displayed() {
   return 0;
 }
 
+// Whole days elapsed since the current streak's start anchor. 0 when no
+// active streak, or the anchor is from the future (clock skew on boot).
+static uint32_t streak_days() {
+  if (s_streak_start_ts == 0 || !clock_synced()) return 0;
+  const uint32_t now = epoch_now();
+  if (now <= s_streak_start_ts) return 0;
+  return (now - s_streak_start_ts) / 86400u;
+}
+
 // ---- publish helpers ----
 static String build_my_activity_json() {
   JsonDocument doc;
@@ -364,6 +393,10 @@ static bool apply_my_activity(uint8_t set, const char* name, uint16_t fg, bool r
   s_my_glyph_idx    = idx;
   if (changed) {
     prefs::my_activity_set(build_my_activity_json());
+    // New icon → partner hasn't acknowledged this one yet. Resets even
+    // on apply-from-MQTT-echo (which shouldn't fire here, but the
+    // semantics are right either way: any change starts an unacked run).
+    s_mini_acknowledged = false;
     s_dirty = true;
     if (republish) publish_my_activity();
   }
@@ -885,16 +918,65 @@ static void render_dial() {
   s_rendered_mine    = round_mine;
   s_rendered_partner = round_partner;
 
+  // Streak counter — small "Nd" above the centre icon, visible when the
+  // current streak has crossed at least one full 24-hour boundary. Sits
+  // in the space between the inner arc (which curves to y≈30 at top) and
+  // the glyph (which starts at y≈80). The idle clock that used to live
+  // at the bottom is gone — the streak replaces it as the ambient
+  // "we're doing this together" indicator.
+  const uint32_t streak = streak_days();
+  if (streak > 0) {
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%lud", (unsigned long)streak);
+    c->setFont(NULL);
+    c->setTextSize(1);
+    c->setTextColor(pack565(190, 190, 210));
+    const int text_w = (int)strlen(buf) * 6;
+    c->setCursor(CX - text_w / 2, 68);
+    c->print(buf);
+  }
+
   // Centre glyph = partner's activity. Only drawn once we've actually
   // received their retained activity payload — until then the centre stays
   // dark so a fresh pair doesn't look like the partner is showing "coffee"
-  // by default. (My own activity lives on the partner's dial, not mine.)
+  // by default.
   if (s_partner_act_seen && s_partner_glyph_idx >= 0) {
+    // "New activity from partner" halo — slow breathing ring just outside
+    // the glyph bounds, in their activity colour. Drawn UNDER the glyph
+    // so the icon stays the focal point. Cleared on the next local tap.
+    if (s_partner_pulse_active) {
+      const float phase = (float)(millis() % 1500) / 1500.0f * TAU;
+      const float alpha = 0.45f + 0.30f * sinf(phase);
+      const uint16_t col = fade_565(s_partner_activity.fg, alpha);
+      c->drawCircle(CX, CY, 50, col);
+      c->drawCircle(CX, CY, 51, col);
+    }
     const int gx = CX - glyphs::W / 2;  // baked glyphs are 80×80 from both sets
     const int gy = CY - glyphs::H / 2;
     blit_glyph_1bit(gx, gy,
                     icon_data(s_partner_activity.set, s_partner_glyph_idx),
                     s_partner_activity.fg);
+  }
+
+  // Mini self-activity below the centre — at 40×40 (half size). Lets me
+  // see what I'm currently broadcasting without going to the picker or
+  // web UI. Sits in the bottom-arc gap (6 o'clock cutout) with a small
+  // gap above the status dot at y=221.
+  //
+  // Colour:
+  //   - Unacknowledged (default after any change to my activity) →
+  //     vibrant, in my activity's fg colour
+  //   - Acknowledged (partner has touched since I last changed activity) →
+  //     muted grey, so "they saw it" reads as a calm visual stand-down
+  if (s_my_glyph_idx >= 0) {
+    constexpr int MINI_SZ = 40;
+    constexpr int MINI_Y  = 174;  // top edge — glyph spans y=174..214
+    const uint16_t mini_fg = s_mini_acknowledged
+        ? pack565(95, 95, 110)   // soft slate grey
+        : s_my_activity.fg;
+    blit_glyph_half(CX - MINI_SZ / 2, MINI_Y,
+                    icon_data(s_my_activity.set, s_my_glyph_idx),
+                    mini_fg);
   }
 
   // Status dot (mine).
@@ -916,24 +998,6 @@ static void render_dial() {
     }
     c->fillCircle(STATUS_DOT_CX, STATUS_DOT_CY, STATUS_DOT_R,
                   fade_565(base, status_alpha));
-  }
-
-  // Idle clock — 60 s+ since last touch, before screensaver kicks in.
-  const uint32_t idle_ms = millis() - s_last_touch_ms;
-  if (idle_ms >= IDLE_CLOCK_MS) {
-    const time_t now_s = (time_t)epoch_now();
-    if (now_s > (time_t)TIME_SANITY_FLOOR) {
-      struct tm tm_local;
-      localtime_r(&now_s, &tm_local);
-      char buf[6];
-      snprintf(buf, sizeof(buf), "%02d:%02d", tm_local.tm_hour, tm_local.tm_min);
-      c->setFont(NULL);
-      c->setTextSize(2);
-      c->setTextColor(0xBDF7);
-      const int text_w = (int)strlen(buf) * 12;
-      c->setCursor(CX - text_w / 2, 218);
-      c->print(buf);
-    }
   }
 
   // Tap pulse — single ring expanding from the tap point, fading out.
@@ -990,6 +1054,7 @@ static String build_heartbeat_json() {
   doc["partner_seen"]  = s_partner_seen;
   doc["my_touch_ts"]      = s_my_touch_ts;
   doc["partner_touch_ts"] = s_partner_touch_ts;
+  doc["streak_days"]      = streak_days();
   doc["idle_s"]     = (uint32_t)((millis() - s_last_touch_ms) / 1000);
   doc["did"]        = mqtt_bus::device_id();
   String out;
@@ -1039,12 +1104,14 @@ void begin() {
   display::set_brightness(s_brightness);
   load_slots();
   load_my_activity();
+  s_streak_start_ts = prefs::streak_start_ts_get();
 
   s_dirty = true;
 
-  Serial.printf("[presence] begin: my_ts=%lu fresh=%u activity=%s:%s\n",
+  Serial.printf("[presence] begin: my_ts=%lu fresh=%u activity=%s:%s streak_anchor=%lu\n",
                 (unsigned long)s_my_touch_ts, s_my_displayed,
-                set_field_name(s_my_activity.set), s_my_activity.name);
+                set_field_name(s_my_activity.set), s_my_activity.name,
+                (unsigned long)s_streak_start_ts);
 }
 
 void set_paused(bool paused) { s_paused = paused; }
@@ -1070,6 +1137,9 @@ static void commit_tap(int tap_x, int tap_y) {
   s_tap_pulse_x        = tap_x;
   s_tap_pulse_y        = tap_y;
   s_tap_pulse_color    = s_my_activity.fg ? s_my_activity.fg : 0xFFFF;
+  // Any local tap counts as acknowledging the partner-activity pulse —
+  // the user looked at the dial and acted.
+  s_partner_pulse_active = false;
   s_dirty = true;
 }
 
@@ -1192,6 +1262,27 @@ void tick() {
   s_my_displayed      = compute_my_displayed();
   s_partner_displayed = compute_freshness(s_partner_touch_ts);
 
+  // ---- streak bookkeeping (strict: either bar at 0 resets) ----
+  // Only evaluate once we have a real epoch clock AND both sides have at
+  // least one anchor (mine from NVS or this session, partner's via the
+  // retained `touch/<DID>` replay on connect). Without the guard, every
+  // boot would briefly see partner_touch_ts==0 → reset the streak before
+  // the retained payload arrives.
+  if (clock_synced() && s_my_touch_ts != 0 && s_partner_touch_ts != 0) {
+    const bool both_nonzero = (s_my_displayed > 0) && (s_partner_displayed > 0);
+    if (both_nonzero && s_streak_start_ts == 0) {
+      s_streak_start_ts = epoch_now();
+      prefs::streak_start_ts_set(s_streak_start_ts);
+      plog("streak started");
+    } else if (!both_nonzero && s_streak_start_ts != 0) {
+      const uint32_t had = (epoch_now() - s_streak_start_ts) / 86400u;
+      plog("streak broke at %lud", (unsigned long)had);
+      s_streak_start_ts = 0;
+      prefs::streak_start_ts_set(0);
+      s_dirty = true;  // streak counter on dial disappears
+    }
+  }
+
   // ---- ease animated values toward targets ----
   const uint32_t now_anim_ms = millis();
   const float dt = (float)(now_anim_ms - s_anim_last_ms) / 1000.0f;
@@ -1263,19 +1354,20 @@ void tick() {
     }
   }
 
+  // Partner-activity pulse breathes until tap dismisses it — mark dirty
+  // every tick while active so the sin envelope animates smoothly.
+  if (s_partner_pulse_active) {
+    s_dirty = true;
+  }
+
   // Idle states animate themselves; keep dirty so they update.
   const uint32_t idle_now = now_anim_ms - s_last_touch_ms;
   if (idle_now >= IDLE_SCREENSAVER_MS) {
-    s_dirty = true;
-  } else if (idle_now >= IDLE_CLOCK_MS) {
-    static uint32_t s_clock_last_refresh = 0;
-    if (now_anim_ms - s_clock_last_refresh > 2000) {
-      s_clock_last_refresh = now_anim_ms;
-      s_dirty = true;
-    }
+    s_dirty = true;  // cube spins
   } else {
-    // Active dial — periodic dirty so the slow decay reads as visible motion
-    // (the spec calls this out as load-bearing for legibility, §3.3).
+    // Active dial face. Periodic dirty so the slow decay reads as visible
+    // motion (§3.3) and the streak counter rolls over at day boundaries
+    // without waiting for the next external event.
     if (now_anim_ms - s_last_decay_redraw >= DECAY_REDRAW_MS) {
       s_last_decay_redraw = now_anim_ms;
       s_dirty = true;
@@ -1315,6 +1407,7 @@ void tick() {
       p["fg"]   = s_partner_activity.fg;
     }
     st["partner_seen"] = s_partner_seen;
+    st["streak_days"]  = streak_days();
     st["status"]       = (s_status_last == STATUS_GREEN ? "green" :
                          (s_status_last == STATUS_ORANGE ? "orange" : "red"));
     String j;
@@ -1370,8 +1463,12 @@ void on_mqtt(const String& topic, const String& payload) {
     s_partner_touch_ts = ts_in;
     s_partner_seen     = true;
     s_partner_displayed = compute_freshness(s_partner_touch_ts);
-    // Partner touch wakes our idle ladder too — they reaching out is also
-    // a signal we should be looking at.
+    // Partner touch = acknowledgement of whatever activity I'm currently
+    // broadcasting. The mini self-icon fades to grey until I next change
+    // my activity (which resets it to "unacknowledged" again).
+    s_mini_acknowledged = true;
+    // Partner touch also wakes our idle ladder — them reaching out is
+    // also a signal we should be looking at the dial.
     s_last_touch_ms = millis();
     s_dirty = true;
     plog("rx touch %s ts=%lu", from.c_str(), (unsigned long)ts_in);
@@ -1407,6 +1504,14 @@ void on_mqtt(const String& topic, const String& payload) {
       plog("rx activity %s:%s unknown glyph", set_field_name(set), nm);
       return;
     }
+    // Only treat as "new for the user's eyes" if the triple actually
+    // differs (or this is the first time we've seen partner's activity at
+    // all). On reconnect the broker replays the retained value unchanged —
+    // we don't want to pulse for that.
+    const bool is_change = !s_partner_act_seen
+                        || s_partner_activity.set != set
+                        || s_partner_activity.fg  != (uint16_t)fg
+                        || strcmp(s_partner_activity.name, nm) != 0;
     s_partner_activity.set = set;
     strncpy(s_partner_activity.name, nm, sizeof(s_partner_activity.name) - 1);
     s_partner_activity.name[sizeof(s_partner_activity.name) - 1] = '\0';
@@ -1414,8 +1519,16 @@ void on_mqtt(const String& topic, const String& payload) {
     s_partner_glyph_idx   = idx;
     s_partner_act_seen    = true;
     s_partner_seen        = true;
+    if (is_change) {
+      s_partner_pulse_active = true;
+      // Wake the screen — the point of the pulse is to draw attention,
+      // which only works if the screen is on the dial face (not the
+      // screensaver or clock).
+      s_last_touch_ms = millis();
+    }
     s_dirty = true;
-    plog("rx activity %s %s:%s", from.c_str(), set_field_name(set), nm);
+    plog("rx activity %s %s:%s%s", from.c_str(), set_field_name(set), nm,
+         is_change ? " [pulse]" : "");
   }
 }
 

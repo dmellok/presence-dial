@@ -313,6 +313,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="kv"><span class="k">wifi rssi</span><span id="sysRssi" class="v">—</span></div>
     <div class="kv"><span class="k">mqtt</span><span id="sysMqtt" class="v">—</span></div>
     <div class="kv"><span class="k">partner seen</span><span id="sysPartner" class="v">—</span></div>
+    <div class="kv"><span class="k">streak</span><span id="sysStreak" class="v">—</span></div>
   </div>
 </div>
 
@@ -872,6 +873,8 @@ async function loadSystem() {
     $('sysRssi').textContent    = (h.rssi || 0) + ' dBm';
     $('sysMqtt').textContent    = h.mqtt ? 'connected' : 'down';
     $('sysPartner').textContent = h.partner_seen ? 'yes' : 'no';
+    const sd = h.streak_days || 0;
+    $('sysStreak').textContent  = sd > 0 ? (sd + ' day' + (sd === 1 ? '' : 's')) : '—';
   } catch (_) {}
 }
 setInterval(loadSystem, 10000);

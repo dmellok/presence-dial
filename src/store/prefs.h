@@ -57,4 +57,11 @@ namespace prefs {
   String   settings_blob_get();
   void     settings_blob_set(const String& json);
 
+  // ---- Streak anchor — unix epoch second when the current "both bars
+  // continuously non-zero" run began. 0 = no current streak (either bar
+  // has hit zero, or the device has never seen both nonzero). Persisted
+  // so the streak survives power loss + OTA.
+  uint32_t streak_start_ts_get();
+  void     streak_start_ts_set(uint32_t ts);
+
 }  // namespace prefs
