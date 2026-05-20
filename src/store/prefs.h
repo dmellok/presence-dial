@@ -35,11 +35,11 @@ namespace prefs {
   // Wipe all keys in the namespace (factory reset).
   void wipe();
 
-  // ---- My freshness anchor — unix epoch seconds of my last tap. 0 = never.
-  // Freshness for the inner arc is derived live as
-  //   max(0, 100 - (now - ts) * 100 / decay_seconds).
-  uint32_t my_touch_ts_get();
-  void     my_touch_ts_set(uint32_t ts);
+  // ---- My current dial value, 0..100. Persisted directly (no decay).
+  // Inner arc displays this; vertical drag updates it; receiving a new
+  // partner activity resets it to 0 so we re-rate against the new context.
+  uint8_t  my_value_get();
+  void     my_value_set(uint8_t v);
 
   // ---- My outgoing activity blob (JSON: {set, name, fg}). Empty string =
   // not yet set; renderer + MQTT publisher fall back to defaults.
@@ -52,16 +52,10 @@ namespace prefs {
   String   slots_blob_get();
   void     slots_blob_set(const String& json);
 
-  // ---- Settings blob (JSON: bars_low, bars_high, mutual, decay_hours,
-  // brightness). Local-only — not synced.
+  // ---- Settings blob (JSON: bars_low, bars_high, mutual, brightness).
+  // bars_* and mutual ride along on shared MQTT topics; brightness is
+  // per-device.
   String   settings_blob_get();
   void     settings_blob_set(const String& json);
-
-  // ---- Streak anchor — unix epoch second when the current "both bars
-  // continuously non-zero" run began. 0 = no current streak (either bar
-  // has hit zero, or the device has never seen both nonzero). Persisted
-  // so the streak survives power loss + OTA.
-  uint32_t streak_start_ts_get();
-  void     streak_start_ts_set(uint32_t ts);
 
 }  // namespace prefs

@@ -122,6 +122,16 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   .setting-row label { flex: 1; font-size: 14px; color: var(--text); }
   .setting-row input[type=range] { width: 160px; max-width: 60%; }
   .setting-row input[type=color] { flex-shrink: 0; }
+  /* Tag next to each setting label so users know which settings propagate
+     to the partner over MQTT and which stay on this device. */
+  .scope {
+    font-size: 9px; font-weight: 600; letter-spacing: .5px;
+    padding: 2px 7px; border-radius: 10px;
+    margin-left: 8px; vertical-align: 2px;
+    text-transform: uppercase;
+  }
+  .scope.shared { background: #1e3a5f; color: #9cc8ff; }
+  .scope.local  { background: #2a2530; color: var(--muted); }
   .kv-list { display: flex; flex-direction: column; }
   .kv-list .kv { display: flex; justify-content: space-between; padding: 5px 0; font-size: 13px; }
   .kv-list .k { color: var(--muted); }
@@ -274,30 +284,26 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <div class="card-label">Palette (radial picker — shared)</div>
+  <div class="card-label">Palette (radial picker) <span class="scope shared">shared</span></div>
   <div id="slots" class="slots"></div>
 </div>
 
 <div class="card">
-  <div class="card-label">Settings (local)</div>
+  <div class="card-label">Settings</div>
   <div class="setting-row">
-    <label for="setBarsLow">Bar low colour</label>
+    <label for="setBarsLow">Bar low colour <span class="scope shared">shared</span></label>
     <input id="setBarsLow" type="color" value="#37196e">
   </div>
   <div class="setting-row">
-    <label for="setBarsHigh">Bar high colour</label>
+    <label for="setBarsHigh">Bar high colour <span class="scope shared">shared</span></label>
     <input id="setBarsHigh" type="color" value="#fa5055">
   </div>
   <div class="setting-row">
-    <label for="setThresh">Mutual-high threshold: <span id="setThreshLabel">80</span>%</label>
+    <label for="setThresh">Mutual-high threshold: <span id="setThreshLabel">80</span>% <span class="scope shared">shared</span></label>
     <input id="setThresh" type="range" min="20" max="100" value="80">
   </div>
   <div class="setting-row">
-    <label for="setDecay">Decay window: <span id="setDecayLabel">6</span> h</label>
-    <input id="setDecay" type="range" min="1" max="24" value="6">
-  </div>
-  <div class="setting-row">
-    <label for="setBrightness">Brightness: <span id="setBrightnessLabel">100</span>%</label>
+    <label for="setBrightness">Brightness: <span id="setBrightnessLabel">100</span>% <span class="scope local">local</span></label>
     <input id="setBrightness" type="range" min="5" max="100" value="100">
   </div>
   <button id="settingsSaveBtn" class="action primary full-width-btn">Save</button>
@@ -313,7 +319,6 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="kv"><span class="k">wifi rssi</span><span id="sysRssi" class="v">—</span></div>
     <div class="kv"><span class="k">mqtt</span><span id="sysMqtt" class="v">—</span></div>
     <div class="kv"><span class="k">partner seen</span><span id="sysPartner" class="v">—</span></div>
-    <div class="kv"><span class="k">streak</span><span id="sysStreak" class="v">—</span></div>
   </div>
 </div>
 
@@ -633,9 +638,6 @@ $('editActBtn').addEventListener('click', openActivityModal);
 $('setThresh').addEventListener('input', e => {
   $('setThreshLabel').textContent = e.target.value;
 });
-$('setDecay').addEventListener('input', e => {
-  $('setDecayLabel').textContent = e.target.value;
-});
 $('setBrightness').addEventListener('input', e => {
   $('setBrightnessLabel').textContent = e.target.value;
 });
@@ -646,12 +648,14 @@ async function loadSettings() {
     const s = await r.json();
     $('setBarsLow').value  = fg565toHex(s.bars_low);
     $('setBarsHigh').value = fg565toHex(s.bars_high);
+    // Live-preview gradient endpoints — without this, heatLow/heatHigh
+    // stayed at their hardcoded JS defaults and the preview's ramp
+    // didn't match whatever the device actually had until the user
+    // touched a colour picker (which fires the input event).
+    heatLow  = hexToRgb($('setBarsLow').value);
+    heatHigh = hexToRgb($('setBarsHigh').value);
     $('setThresh').value   = s.mutual;
     $('setThreshLabel').textContent = s.mutual;
-    if (typeof s.decay_hours === 'number') {
-      $('setDecay').value = s.decay_hours;
-      $('setDecayLabel').textContent = s.decay_hours;
-    }
     if (typeof s.brightness === 'number') {
       $('setBrightness').value = s.brightness;
       $('setBrightnessLabel').textContent = s.brightness;
@@ -662,11 +666,10 @@ $('settingsSaveBtn').addEventListener('click', async () => {
   const btn = $('settingsSaveBtn');
   btn.disabled = true;
   const body = {
-    bars_low:    hexToFg565($('setBarsLow').value),
-    bars_high:   hexToFg565($('setBarsHigh').value),
-    mutual:      parseInt($('setThresh').value, 10),
-    decay_hours: parseInt($('setDecay').value, 10),
-    brightness:  parseInt($('setBrightness').value, 10),
+    bars_low:   hexToFg565($('setBarsLow').value),
+    bars_high:  hexToFg565($('setBarsHigh').value),
+    mutual:     parseInt($('setThresh').value, 10),
+    brightness: parseInt($('setBrightness').value, 10),
   };
   try {
     const r = await fetch('/api/settings', {
@@ -753,12 +756,12 @@ function renderPreview(state) {
     drawTicks();
     previewTracksDrawn = true;
   }
-  const partnerFresh = state.partner_freshness ?? 0;
-  const meFresh      = state.me_freshness ?? 0;
-  $('heat-outer').setAttribute('d', arcPath(partnerFresh, 113));
-  $('heat-outer').setAttribute('stroke', heatColor(partnerFresh));
-  $('heat-inner').setAttribute('d', arcPath(meFresh, 90));
-  $('heat-inner').setAttribute('stroke', heatColor(meFresh));
+  const partnerV = state.partner_value ?? 0;
+  const meV      = state.me_value ?? 0;
+  $('heat-outer').setAttribute('d', arcPath(partnerV, 113));
+  $('heat-outer').setAttribute('stroke', heatColor(partnerV));
+  $('heat-inner').setAttribute('d', arcPath(meV, 90));
+  $('heat-inner').setAttribute('stroke', heatColor(meV));
 
   // Centre = partner's activity, only once they've broadcast something.
   const wrap = $('preview-icon-wrap');
@@ -792,8 +795,8 @@ if (!captureMode) {
   const paintSample = () => {
     if (!slots || slots.length === 0) { setTimeout(paintSample, 100); return; }
     renderPreview({
-      me_freshness: 80,
-      partner_freshness: 60,
+      me_value: 80,
+      partner_value: 60,
       my_activity: myActivity,
       partner_activity: slots[4] || myActivity,
       partner_seen: true,
@@ -873,12 +876,125 @@ async function loadSystem() {
     $('sysRssi').textContent    = (h.rssi || 0) + ' dBm';
     $('sysMqtt').textContent    = h.mqtt ? 'connected' : 'down';
     $('sysPartner').textContent = h.partner_seen ? 'yes' : 'no';
-    const sd = h.streak_days || 0;
-    $('sysStreak').textContent  = sd > 0 ? (sd + ' day' + (sd === 1 ? '' : 's')) : '—';
   } catch (_) {}
 }
 setInterval(loadSystem, 10000);
 loadSystem();
+</script>
+</body>
+</html>
+)HTML";
+
+// Hidden /msg page — not linked from the main UI. Type the URL to find
+// it. Minimal: short text input + effect selector + send button. POSTs
+// to /api/msg which validates and publishes over MQTT (non-retained).
+static const char MSG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>presence-dial · msg</title>
+<style>
+  :root {
+    --bg: #0a0a0c; --card: #15151a; --card-border: #25252d;
+    --input: #1c1c22; --text: #f0f0f2; --muted: #888893; --accent: #4a9eff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+    background: var(--bg); color: var(--text);
+    min-height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+    padding: 22px 14px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 14px; padding: 24px;
+    max-width: 380px; width: 100%;
+  }
+  h1 { font-size: 18px; font-weight: 600; margin-bottom: 4px; }
+  .sub { font-size: 12px; color: var(--muted); margin-bottom: 18px; font-variant: small-caps; letter-spacing: 1px; }
+  label { display: block; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px; margin-top: 14px; font-weight: 600; }
+  input[type=text], select {
+    width: 100%;
+    padding: 10px 12px; font: inherit; color: var(--text);
+    background: var(--input); border: 1px solid var(--card-border);
+    border-radius: 8px;
+    appearance: none; -webkit-appearance: none;
+  }
+  input[type=text]:focus, select:focus { outline: none; border-color: var(--accent); }
+  .counter { font-size: 11px; color: var(--muted); text-align: right; margin-top: 4px; font-family: ui-monospace, monospace; }
+  button {
+    width: 100%;
+    margin-top: 18px;
+    padding: 12px 18px; font: inherit; font-weight: 500;
+    background: var(--accent); color: white;
+    border: none; border-radius: 8px; cursor: pointer;
+    transition: background 80ms;
+  }
+  button:hover { background: #5fadff; }
+  button:disabled { background: #25252d; color: #555; cursor: not-allowed; }
+  .status { margin-top: 14px; text-align: center; font-size: 12px; color: var(--muted); min-height: 18px; }
+  .status.ok  { color: #4ade80; }
+  .status.err { color: #f87171; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>send a message</h1>
+  <div class="sub">appears full-screen on partner's dial</div>
+
+  <label for="text">message</label>
+  <input id="text" type="text" maxlength="24" placeholder="hi" autocomplete="off" autofocus>
+  <div class="counter"><span id="count">0</span> / 24</div>
+
+  <label for="effect">effect</label>
+  <select id="effect">
+    <option value="pulse">pulse — breathing ring</option>
+    <option value="sparkle">sparkle — twinkling dots</option>
+    <option value="ripple">ripple — expanding rings</option>
+  </select>
+
+  <button id="send">send</button>
+  <div id="status" class="status"></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+$('text').addEventListener('input', e => {
+  $('count').textContent = e.target.value.length;
+});
+function setStatus(msg, cls) {
+  $('status').textContent = msg || '';
+  $('status').className = 'status' + (cls ? ' ' + cls : '');
+}
+$('send').addEventListener('click', async () => {
+  const text = $('text').value.trim();
+  if (!text) { setStatus('type something first', 'err'); return; }
+  $('send').disabled = true;
+  setStatus('sending…');
+  try {
+    const r = await fetch('/api/msg', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ text, effect: $('effect').value }),
+    });
+    const j = await r.json();
+    if (r.ok && j.ok) {
+      setStatus('sent ✓', 'ok');
+      $('text').value = '';
+      $('count').textContent = '0';
+    } else {
+      setStatus('failed: ' + (j.error || r.status), 'err');
+    }
+  } catch (e) {
+    setStatus('network error: ' + e.message, 'err');
+  }
+  $('send').disabled = false;
+});
+$('text').addEventListener('keydown', e => {
+  if (e.key === 'Enter') $('send').click();
+});
 </script>
 </body>
 </html>
@@ -896,6 +1012,26 @@ void begin(const char* hostname) {
     res->addHeader("Cache-Control", "no-cache");
     req->send(res);
   });
+
+  // Hidden / unlinked — type the URL directly to find it. Sends a short
+  // message + effect that appears full-screen on partner's dial.
+  s_server.on("/msg", HTTP_GET, [](AsyncWebServerRequest* req) {
+    AsyncWebServerResponse* res = req->beginResponse_P(200, "text/html", MSG_HTML);
+    res->addHeader("Cache-Control", "no-cache");
+    req->send(res);
+  });
+
+  s_server.addHandler(new AsyncCallbackJsonWebHandler(
+    "/api/msg",
+    [](AsyncWebServerRequest* req, JsonVariant& json) {
+      String body;
+      serializeJson(json, body);
+      if (presence::send_message_json(body)) {
+        req->send(200, "application/json", "{\"ok\":true}");
+      } else {
+        req->send(400, "application/json", "{\"error\":\"invalid message payload\"}");
+      }
+    }));
 
   s_server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest* req) {
     JsonDocument doc;

@@ -24,11 +24,10 @@ static constexpr const char* K_MQTT_USER   = "mqtt_user";
 static constexpr const char* K_MQTT_PASS   = "mqtt_pass";
 static constexpr const char* K_PAIR_ID     = "pair_id";
 static constexpr const char* K_DEVICE_ID   = "device_id";
-static constexpr const char* K_MY_TOUCH_TS = "my_touch_ts";
+static constexpr const char* K_MY_VALUE    = "my_value";
 static constexpr const char* K_MY_ACTIVITY = "my_activity";
 static constexpr const char* K_SLOTS       = "slots";
 static constexpr const char* K_SETTINGS    = "settings";
-static constexpr const char* K_STREAK_TS   = "streak_ts";
 
 void begin() {
   if (!nvs.begin(NS, /*readOnly=*/false)) {
@@ -73,8 +72,8 @@ void wipe() {
   Serial.println("[prefs] NVS cleared");
 }
 
-uint32_t my_touch_ts_get()                 { return nvs.getULong(K_MY_TOUCH_TS, 0); }
-void     my_touch_ts_set(uint32_t ts)      { nvs.putULong(K_MY_TOUCH_TS, ts); }
+uint8_t  my_value_get()                    { return nvs.getUChar(K_MY_VALUE, 0); }
+void     my_value_set(uint8_t v)           { nvs.putUChar(K_MY_VALUE, v); }
 
 String   my_activity_get()                 { return nvs.getString(K_MY_ACTIVITY, ""); }
 void     my_activity_set(const String& s)  { nvs.putString(K_MY_ACTIVITY, s); }
@@ -83,8 +82,5 @@ String   slots_blob_get()                  { return nvs.getString(K_SLOTS, ""); 
 void     slots_blob_set(const String& s)   { nvs.putString(K_SLOTS, s); }
 String   settings_blob_get()               { return nvs.getString(K_SETTINGS, ""); }
 void     settings_blob_set(const String& s){ nvs.putString(K_SETTINGS, s); }
-
-uint32_t streak_start_ts_get()             { return nvs.getULong(K_STREAK_TS, 0); }
-void     streak_start_ts_set(uint32_t ts)  { nvs.putULong(K_STREAK_TS, ts); }
 
 }  // namespace prefs

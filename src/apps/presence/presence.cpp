@@ -38,17 +38,15 @@ static constexpr uint16_t TRACK_COLOR = 0x18C4;  // dim plum
 // reference posts so the eye reads "the arc has crossed below the middle".
 static constexpr uint16_t TICK_COLOR  = 0x29A8;  // muted plum, a touch brighter than the track
 
-// ---- gesture / decay thresholds ----
+// ---- gesture thresholds ----
 static constexpr uint32_t LONG_PRESS_MS         = 700;
 static constexpr uint32_t TAP_CHAIN_WINDOW_MS   = 300;
-static constexpr int      DRAG_ENGAGE_PX        = 12;
+static constexpr int      DRAG_ENGAGE_PX        = 8;
 static constexpr int      PICKER_DEAD_ZONE_PX   = 15;
-static constexpr uint32_t TIME_SANITY_FLOOR     = 1700000000u;
+// Vertical-drag sensitivity. 2 px per percent → ~200 px of drag spans
+// the full 0..100 range, i.e. about a screen-height worth of motion.
+static constexpr int      SENS_PX_PER_PERCENT   = 2;
 static constexpr float    ANIM_TAU_SEC          = 0.20f;
-
-// Tap-pulse animation — a single ring grows + fades from the tap point.
-static constexpr uint32_t TAP_PULSE_DUR_MS      = 500;
-static constexpr int      TAP_PULSE_MAX_R       = 60;
 
 // Status dot
 static constexpr int      STATUS_DOT_CX         = CX;
@@ -62,15 +60,27 @@ static constexpr uint32_t CELEBRATION_DUR_MS    = 1500;
 static constexpr int      CELEBRATION_MAX_R     = 145;
 static constexpr int      CELEBRATION_RIPPLES   = 3;
 
-// Idle threshold — after this long with no input, the cube screensaver
-// takes over. The intermediate "idle clock" tier from sync-dial is gone;
-// the streak counter above the centre icon is now the persistent ambient
-// signal so a static dial face is informative enough on its own.
-static constexpr uint32_t IDLE_SCREENSAVER_MS = 5u * 60u * 1000u; // 5 min
+// Poke / wave — transient one-shot triggered by double-tap. A ring grows
+// + fades from the centre on both dials, in the sender's activity colour.
+// No bar change; pure "thinking of you" signal separate from the rating.
+static constexpr uint32_t POKE_DUR_MS           = 700;
+static constexpr int      POKE_R_START          = 30;
+static constexpr int      POKE_R_END            = 105;
 
-// While the dial isn't idle, mark dirty every 5 s so the slow decay shows
-// as visible motion rather than a sudden jump after looking away.
-static constexpr uint32_t DECAY_REDRAW_MS = 5u * 1000u;
+// Short message overlay — full-screen text + effect, triggered by the
+// hidden /msg web UI. 6 s total: fade-in, persist, fade-out. Tap
+// dismisses early. Effect IDs are exchanged as small ints (not strings)
+// in the MQTT payload so the receiver doesn't need to keyword-match.
+static constexpr uint32_t MSG_TOTAL_MS    = 6000;
+static constexpr uint32_t MSG_FADE_IN_MS  = 500;
+static constexpr uint32_t MSG_FADE_OUT_MS = 1000;
+static constexpr int      MSG_TEXT_MAX    = 24;
+enum MsgEffect : uint8_t { MSG_FX_PULSE = 0, MSG_FX_SPARKLE = 1, MSG_FX_RIPPLE = 2 };
+
+// Periodic forced redraw — keeps animations smooth even if nothing else
+// has dirtied the frame. Modest cadence; the dial is mostly static when
+// no one's interacting.
+static constexpr uint32_t PERIODIC_REDRAW_MS = 5u * 1000u;
 
 // Heartbeat publish cadence (matches sync-dial's interval).
 static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 60u * 1000u;
@@ -78,14 +88,13 @@ static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 60u * 1000u;
 // Nine activity slots — picker palette.
 static constexpr int ACTIVITY_COUNT = 9;
 
-// ---- runtime-tunable settings (local NVS only — not synced) ----
-// Declared up top so heat_color() below can read them.
+// ---- runtime-tunable settings ----
+// Declared up top so heat_color() can read them. bars_*, mutual sync over
+// MQTT; brightness is per-device.
 static uint16_t s_bars_low_color   = 0x29F2;   // deep indigo
 static uint16_t s_bars_high_color  = 0xFA0A;   // hot coral
 static uint8_t  s_mutual_threshold = 80;
 static uint8_t  s_brightness       = 100;
-static uint32_t s_decay_hours      = 6;        // 1..24
-static uint32_t s_decay_seconds    = 6u * 3600u;
 
 // ---- colour helpers ----
 static constexpr uint16_t pack565(uint8_t r, uint8_t g, uint8_t b) {
@@ -167,34 +176,38 @@ static inline const char* set_field_name(uint8_t s) {
 }
 
 // ---- state ----
-// Mine
-static uint32_t s_my_touch_ts        = 0;     // unix epoch seconds, 0 = never (post-sync)
-static uint32_t s_pre_sync_touch_ms  = 0;     // millis() of a tap before NTP synced; 0 = none pending
+// Mine — both value (0..100) and activity persisted to NVS.
+static uint8_t  s_my_value           = 0;
+static float    s_my_animated        = 0.0f;
 static Activity s_my_activity        = {};
 static int      s_my_glyph_idx       = -1;
-static uint8_t  s_my_displayed       = 0;
-static float    s_my_animated        = 0.0f;
 
-// Partner — comes back from retained `touch/<DID>` + `activity/<DID>` on connect.
-// Not persisted to NVS.
-static uint32_t s_partner_touch_ts   = 0;
-static bool     s_partner_seen       = false;  // any retained payload received yet
-static bool     s_partner_act_seen   = false;
+// Partner — comes back from retained `value/<DID>` + `activity/<DID>`
+// on connect. Not persisted to NVS.
+static uint8_t  s_partner_value      = 0;
+static float    s_partner_animated   = 0.0f;
+static bool     s_partner_seen       = false;  // any retained payload at all
+static bool     s_partner_val_seen   = false;  // value specifically received
+static bool     s_partner_act_seen   = false;  // activity specifically received
 static Activity s_partner_activity   = {};
 static int      s_partner_glyph_idx  = -1;
-static uint8_t  s_partner_displayed  = 0;
-static float    s_partner_animated   = 0.0f;
 
 // Render bookkeeping
 static uint32_t s_anim_last_ms       = 0;
 static uint8_t  s_rendered_mine      = 255;
 static uint8_t  s_rendered_partner   = 255;
-static uint32_t s_last_decay_redraw  = 0;
+static uint32_t s_last_periodic_redraw = 0;
 static bool     s_dirty              = true;
 
-// Gesture FSM. Simpler than sync's: no vertical/horizontal drag and no
-// double-tap. A press either becomes a tap (commit on release) or a
-// long-press (opens the picker; release commits the hovered wedge).
+// Gesture FSM. A press becomes one of:
+//   - a tap (short + motionless): no commit, but counts toward the 5×tap
+//     verbose-mode toggle
+//   - a long-press (≥700 ms, still): opens the radial activity picker
+//   - a vertical drag: live-updates my dial value while the finger moves;
+//     commits + publishes on release
+// Horizontal drags are ignored — easier to leave reserved than to
+// accidentally trigger from a stray sideways swipe.
+enum DragMode : uint8_t { DRAG_NONE = 0, DRAG_VERTICAL = 1 };
 static bool     s_was_pressed            = false;
 static int      s_press_start_x          = 0;
 static int      s_press_start_y          = 0;
@@ -203,42 +216,45 @@ static int      s_press_last_y           = 0;
 static uint32_t s_press_start_ms         = 0;
 static uint32_t s_last_tap_release_ms    = 0;
 static int      s_tap_chain              = 0;
+static DragMode s_drag_mode              = DRAG_NONE;
+static uint8_t  s_drag_anchor            = 0;
 // Idle ms at the moment the most recent press started. If the release path
 // decides the press was a CST816S phantom edge, we roll s_last_touch_ms
-// back to (now - s_idle_at_press_start) so the screensaver still triggers.
+// back to (now - s_idle_at_press_start) so the heartbeat's idle_s field
+// stays accurate instead of resetting on every spurious rising edge.
 static uint32_t s_idle_at_press_start    = 0;
 
-// Idle timer (drives clock + screensaver). Bumped on every press-start
-// AND on inbound `touch/<DID>` from the partner (a remote touch wakes us).
+// Last user/partner activity timestamp in millis. Surfaced as the
+// heartbeat's `idle_s` field. No screensaver — the dial face is always-on.
 static uint32_t s_last_touch_ms          = 0;
 
 // Long-press → radial picker.
 static bool s_picker_mode  = false;
 static int  s_picker_hover = -1;
 
-// Tap pulse — small ring fading outward from the tap point.
-static uint32_t s_tap_pulse_start_ms = 0;
-static int      s_tap_pulse_x        = CX;
-static int      s_tap_pulse_y        = CY;
-static uint16_t s_tap_pulse_color    = 0xFFFF;
-
 // Partner-activity "you have a new thing to look at" indicator. Set true
 // when an inbound activity actually changes the triple; cleared on the
-// next local tap. Drawn as a slow breathing halo around the centre icon.
+// next local press of any kind (tap, drag, or picker open). Drawn as a
+// slow breathing halo around the centre icon.
 static bool s_partner_pulse_active = false;
 
-// Streak — number of contiguous 24-hour periods during which BOTH bars
-// have stayed non-zero (strict: either bar hitting 0 resets). Anchored
-// to the epoch second when the current run began; 0 = no current streak.
-// Persisted to NVS so power loss / OTA / wifi blips don't reset it.
-static uint32_t s_streak_start_ts = 0;
+// Poke / wave — animation state. Active for POKE_DUR_MS after a
+// double-tap from either side. Colour carries the sender's activity fg.
+static uint32_t s_poke_start_ms = 0;
+static uint16_t s_poke_color    = 0xFFFF;
 
-// Acknowledgement state for the mini self-activity icon below the centre.
-// false = I've published an activity since partner's last touch (so they
-// haven't acknowledged the current icon yet); true = they have touched
-// since I last changed my activity. Drives the icon's colour: vibrant
-// when unacknowledged, faded grey once they've seen it.
-static bool s_mini_acknowledged = false;
+// Short message overlay state. Two lifetimes:
+//   - Local echo (sender's own confirmation): auto-fades after
+//     MSG_TOTAL_MS (fade-in, persist, fade-out, clear).
+//   - Inbound from partner: persists indefinitely at full opacity until
+//     the receiver taps to dismiss. We want the partner's words to wait
+//     for the user's eyes, not time out while they're across the room.
+// `s_msg_persist` toggles between the two modes.
+static uint32_t s_msg_start_ms        = 0;
+static char     s_msg_text[MSG_TEXT_MAX + 1] = {0};
+static uint8_t  s_msg_effect          = MSG_FX_PULSE;
+static uint16_t s_msg_color           = 0xFFFF;
+static bool     s_msg_persist         = false;
 
 // Status dot
 enum StatusState : uint8_t { STATUS_RED = 0, STATUS_ORANGE = 1, STATUS_GREEN = 2 };
@@ -281,51 +297,6 @@ static void plog(const char* fmt, ...) {
   if (s_verbose_mode) s_dirty = true;
 }
 
-// ---- clock / freshness helpers ----
-static inline uint32_t epoch_now()    { return (uint32_t)time(nullptr); }
-static inline bool     clock_synced() { return epoch_now() > TIME_SANITY_FLOOR; }
-
-// Linear decay from 100 % at touch_ts down to 0 over `s_decay_seconds`.
-// Returns 0 when the clock isn't yet synced (caller should use the pre-sync
-// fallback path instead).
-static uint8_t compute_freshness(uint32_t ts) {
-  if (ts == 0 || !clock_synced()) return 0;
-  const uint32_t now = epoch_now();
-  if (now <= ts) return 100;
-  const uint32_t elapsed = now - ts;
-  if (elapsed >= s_decay_seconds) return 0;
-  const uint32_t left = s_decay_seconds - elapsed;
-  return (uint8_t)((uint64_t)left * 100u / (uint64_t)s_decay_seconds);
-}
-
-// Pre-sync version, using millis() as the local monotonic clock. Used only
-// while NTP hasn't caught up yet — once it does, the tap is promoted to a
-// real epoch timestamp by promote_pre_sync_touch().
-static uint8_t compute_freshness_pre_sync(uint32_t pulse_ms_anchor) {
-  if (pulse_ms_anchor == 0) return 0;
-  const uint32_t now = millis();
-  if (now <= pulse_ms_anchor) return 100;
-  const uint32_t elapsed_s = (now - pulse_ms_anchor) / 1000u;
-  if (elapsed_s >= s_decay_seconds) return 0;
-  const uint32_t left = s_decay_seconds - elapsed_s;
-  return (uint8_t)((uint64_t)left * 100u / (uint64_t)s_decay_seconds);
-}
-
-static uint8_t compute_my_displayed() {
-  if (s_my_touch_ts != 0) return compute_freshness(s_my_touch_ts);
-  if (s_pre_sync_touch_ms != 0) return compute_freshness_pre_sync(s_pre_sync_touch_ms);
-  return 0;
-}
-
-// Whole days elapsed since the current streak's start anchor. 0 when no
-// active streak, or the anchor is from the future (clock skew on boot).
-static uint32_t streak_days() {
-  if (s_streak_start_ts == 0 || !clock_synced()) return 0;
-  const uint32_t now = epoch_now();
-  if (now <= s_streak_start_ts) return 0;
-  return (now - s_streak_start_ts) / 86400u;
-}
-
 // ---- publish helpers ----
 static String build_my_activity_json() {
   JsonDocument doc;
@@ -337,13 +308,74 @@ static String build_my_activity_json() {
   return out;
 }
 
-static void publish_touch(uint32_t ts) {
+static void publish_my_value() {
+  if (!mqtt_bus::is_connected()) return;
+  char buf[32];
+  snprintf(buf, sizeof(buf), "{\"value\":%u}", (unsigned)s_my_value);
+  const String t = mqtt_bus::topic((String("value/") + mqtt_bus::device_id()).c_str());
+  const bool ok = mqtt_bus::publish(t.c_str(), buf, /*retain=*/true);
+  plog("pub value=%u %s", (unsigned)s_my_value, ok ? "ok" : "FAIL");
+}
+
+// Commit a new local value: persist + publish + mark dirty. Used by the
+// vertical-drag release path and by the activity-change auto-reset.
+static void set_my_value(uint8_t v) {
+  if (v > 100) v = 100;
+  if (v == s_my_value) return;
+  s_my_value = v;
+  prefs::my_value_set(s_my_value);
+  publish_my_value();
+  s_dirty = true;
+}
+
+// Local trigger for the poke ring animation. Called both when I
+// double-tap (with my activity colour) and when partner's poke arrives
+// over MQTT (with their colour from the payload).
+static void trigger_poke(uint16_t color) {
+  s_poke_start_ms = millis();
+  s_poke_color    = color;
+  s_dirty         = true;
+}
+
+// Non-retained one-shot. Receiver renders a ring flash and that's it —
+// no state, no bar change, no NVS write. If MQTT is down the publish
+// fails silently; the local ring still flashes as immediate feedback.
+static void publish_poke() {
   if (!mqtt_bus::is_connected()) return;
   char buf[40];
-  snprintf(buf, sizeof(buf), "{\"ts\":%lu}", (unsigned long)ts);
-  const String t = mqtt_bus::topic((String("touch/") + mqtt_bus::device_id()).c_str());
-  const bool ok = mqtt_bus::publish(t.c_str(), buf, /*retain=*/true);
-  plog("pub touch ts=%lu %s", (unsigned long)ts, ok ? "ok" : "FAIL");
+  snprintf(buf, sizeof(buf), "{\"fg\":%u}", (unsigned)s_my_activity.fg);
+  const String t = mqtt_bus::topic((String("poke/") + mqtt_bus::device_id()).c_str());
+  const bool ok = mqtt_bus::publish(t.c_str(), buf, /*retain=*/false);
+  plog("pub poke %s", ok ? "ok" : "FAIL");
+}
+
+// Short-message overlay trigger. Used both locally (as confirmation
+// after the sender posts /api/msg, persist=false) and on inbound MQTT
+// receive (persist=true — waits for the user's tap to dismiss). Colour
+// is the sender's activity fg so partner instantly reads "this is from
+// kayden" from the hue alone.
+static void trigger_message(const char* text, uint8_t effect, uint16_t color, bool persist) {
+  if (!text) text = "";
+  strncpy(s_msg_text, text, MSG_TEXT_MAX);
+  s_msg_text[MSG_TEXT_MAX] = '\0';
+  s_msg_effect    = (effect <= MSG_FX_RIPPLE) ? effect : MSG_FX_PULSE;
+  s_msg_color     = color ? color : 0xFFFF;
+  s_msg_persist   = persist;
+  s_msg_start_ms  = millis();
+  s_dirty         = true;
+}
+
+static void publish_message(const char* text, uint8_t effect) {
+  if (!mqtt_bus::is_connected()) return;
+  JsonDocument doc;
+  doc["text"]   = text ? text : "";
+  doc["effect"] = effect;
+  doc["fg"]     = s_my_activity.fg;
+  String body;
+  serializeJson(doc, body);
+  const String t = mqtt_bus::topic((String("msg/") + mqtt_bus::device_id()).c_str());
+  const bool ok = mqtt_bus::publish(t.c_str(), body.c_str(), /*retain=*/false);
+  plog("pub msg fx=%u %s", (unsigned)effect, ok ? "ok" : "FAIL");
 }
 
 static void publish_my_activity() {
@@ -359,20 +391,14 @@ static void publish_my_activity() {
 // edit needs to propagate to the partner.
 static void publish_slots();
 
-// ---- pre-sync tap promotion ----
-// Called from tick() once the clock crosses the sanity floor. Anchors the
-// pending pre-sync tap to a real epoch and republishes it so the partner
-// gets a meaningful ts (not 0).
-static void promote_pre_sync_touch() {
-  if (s_pre_sync_touch_ms == 0) return;
-  if (!clock_synced()) return;
-  const uint32_t elapsed_s = (millis() - s_pre_sync_touch_ms) / 1000u;
-  s_my_touch_ts       = epoch_now() - elapsed_s;
-  s_pre_sync_touch_ms = 0;
-  prefs::my_touch_ts_set(s_my_touch_ts);
-  plog("clock synced; anchor my ts=%lu", (unsigned long)s_my_touch_ts);
-  publish_touch(s_my_touch_ts);
-}
+// Forward decl — defined below, called from apply_settings_object() when
+// a local commit changes either gradient endpoint.
+static void publish_colors();
+
+// Forward decl — shared so both sides fire the celebration at the same
+// moment. Different thresholds would mean only one device celebrates
+// and the synchrony of the gesture breaks down.
+static void publish_mutual();
 
 // ---- activity (mine) ----
 // Apply an Activity triple to my outgoing state. `republish` controls whether
@@ -393,10 +419,6 @@ static bool apply_my_activity(uint8_t set, const char* name, uint16_t fg, bool r
   s_my_glyph_idx    = idx;
   if (changed) {
     prefs::my_activity_set(build_my_activity_json());
-    // New icon → partner hasn't acknowledged this one yet. Resets even
-    // on apply-from-MQTT-echo (which shouldn't fire here, but the
-    // semantics are right either way: any change starts an unacked run).
-    s_mini_acknowledged = false;
     s_dirty = true;
     if (republish) publish_my_activity();
   }
@@ -538,11 +560,10 @@ static void load_slots() {
 // ---- settings ----
 static String build_settings_json() {
   JsonDocument doc;
-  doc["bars_low"]    = s_bars_low_color;
-  doc["bars_high"]   = s_bars_high_color;
-  doc["mutual"]      = s_mutual_threshold;
-  doc["decay_hours"] = s_decay_hours;
-  doc["brightness"]  = s_brightness;
+  doc["bars_low"]   = s_bars_low_color;
+  doc["bars_high"]  = s_bars_high_color;
+  doc["mutual"]     = s_mutual_threshold;
+  doc["brightness"] = s_brightness;
   String out;
   serializeJson(doc, out);
   return out;
@@ -550,31 +571,91 @@ static String build_settings_json() {
 
 static bool apply_settings_object(JsonObject o) {
   if (o.isNull()) return false;
-  const int lo = o["bars_low"]    | -1;
-  const int hi = o["bars_high"]   | -1;
-  const int mt = o["mutual"]      | -1;
-  const int dh = o["decay_hours"] | -1;
-  const int br = o["brightness"]  | -1;
+  const int lo = o["bars_low"]   | -1;
+  const int hi = o["bars_high"]  | -1;
+  const int mt = o["mutual"]     | -1;
+  const int br = o["brightness"] | -1;
   if (lo < 0 || lo > 0xFFFF) return false;
   if (hi < 0 || hi > 0xFFFF) return false;
   if (mt < 0 || mt > 100)    return false;
-  if (dh != -1 && (dh < 1 || dh > 24))    return false;
-  if (br != -1 && (br < 0 || br > 100))   return false;
+  if (br != -1 && (br < 0 || br > 100)) return false;
   bool any = false;
-  if ((uint16_t)lo != s_bars_low_color)   { s_bars_low_color  = (uint16_t)lo; any = true; }
-  if ((uint16_t)hi != s_bars_high_color)  { s_bars_high_color = (uint16_t)hi; any = true; }
-  if ((uint8_t)mt  != s_mutual_threshold) { s_mutual_threshold = (uint8_t)mt; any = true; }
-  if (dh >= 1 && (uint32_t)dh != s_decay_hours) {
-    s_decay_hours   = (uint32_t)dh;
-    s_decay_seconds = s_decay_hours * 3600u;
-    any = true;
-  }
+  bool colors_changed = false;
+  bool mutual_changed = false;
+  if ((uint16_t)lo != s_bars_low_color)   { s_bars_low_color  = (uint16_t)lo; any = true; colors_changed = true; }
+  if ((uint16_t)hi != s_bars_high_color)  { s_bars_high_color = (uint16_t)hi; any = true; colors_changed = true; }
+  if ((uint8_t)mt  != s_mutual_threshold) { s_mutual_threshold = (uint8_t)mt; any = true; mutual_changed = true; }
   if (br >= 0 && (uint8_t)br != s_brightness) {
     s_brightness = (uint8_t)br;
     display::set_brightness(s_brightness);
     any = true;
   }
   if (any) {
+    prefs::settings_blob_set(build_settings_json());
+    s_dirty = true;
+    // Pair-visible settings (gradient endpoints, mutual threshold) are
+    // shared so both dials interpret the bars and fire the celebration
+    // in lock-step. Brightness stays local — different ambient light in
+    // each room. These helpers no-op if MQTT isn't connected (e.g.
+    // boot-time load_settings).
+    if (colors_changed) publish_colors();
+    if (mutual_changed) publish_mutual();
+  }
+  return true;
+}
+
+static void publish_colors() {
+  if (!mqtt_bus::is_connected()) return;
+  JsonDocument doc;
+  doc["low"]  = s_bars_low_color;
+  doc["high"] = s_bars_high_color;
+  String body;
+  serializeJson(doc, body);
+  const String t = mqtt_bus::topic("colors");
+  const bool ok = mqtt_bus::publish(t.c_str(), body.c_str(), /*retain=*/true);
+  plog("pub colors lo=%u hi=%u %s",
+       (unsigned)s_bars_low_color, (unsigned)s_bars_high_color,
+       ok ? "ok" : "FAIL");
+}
+
+// Inbound shared-colors payload — updates state directly (not via
+// apply_settings_object, which would loop back to publish_colors and
+// echo). Persists by re-serialising the full settings blob so the local
+// per-device settings (mutual, brightness) round-trip across reboot
+// unchanged.
+static bool apply_colors_payload(JsonObject o) {
+  if (o.isNull()) return false;
+  const int lo = o["low"]  | -1;
+  const int hi = o["high"] | -1;
+  if (lo < 0 || lo > 0xFFFF) return false;
+  if (hi < 0 || hi > 0xFFFF) return false;
+  bool any = false;
+  if ((uint16_t)lo != s_bars_low_color)  { s_bars_low_color  = (uint16_t)lo; any = true; }
+  if ((uint16_t)hi != s_bars_high_color) { s_bars_high_color = (uint16_t)hi; any = true; }
+  if (any) {
+    prefs::settings_blob_set(build_settings_json());
+    s_dirty = true;
+  }
+  return true;
+}
+
+static void publish_mutual() {
+  if (!mqtt_bus::is_connected()) return;
+  JsonDocument doc;
+  doc["threshold"] = s_mutual_threshold;
+  String body;
+  serializeJson(doc, body);
+  const String t = mqtt_bus::topic("mutual");
+  const bool ok = mqtt_bus::publish(t.c_str(), body.c_str(), /*retain=*/true);
+  plog("pub mutual %u %s", (unsigned)s_mutual_threshold, ok ? "ok" : "FAIL");
+}
+
+static bool apply_mutual_payload(JsonObject o) {
+  if (o.isNull()) return false;
+  const int mt = o["threshold"] | -1;
+  if (mt < 0 || mt > 100) return false;
+  if ((uint8_t)mt != s_mutual_threshold) {
+    s_mutual_threshold = (uint8_t)mt;
     prefs::settings_blob_set(build_settings_json());
     s_dirty = true;
   }
@@ -739,97 +820,6 @@ static void render_radial_picker() {
   c->fillCircle(CX, CY, 4, pack565(60, 60, 80));
 }
 
-// ---- screensaver (3D wireframe cube with chromatic-aberration jitter) ----
-static void render_screensaver(uint32_t now_ms) {
-  Arduino_Canvas* c = display::canvas();
-  c->fillScreen(0x0000);
-
-  constexpr int   BLOCK_PX  = 6;
-  constexpr float CUBE_HALF = 42.0f;
-  constexpr float PROJ_D    = 180.0f;
-
-  static const float V[8][3] = {
-    {-CUBE_HALF, -CUBE_HALF, -CUBE_HALF},
-    { CUBE_HALF, -CUBE_HALF, -CUBE_HALF},
-    { CUBE_HALF,  CUBE_HALF, -CUBE_HALF},
-    {-CUBE_HALF,  CUBE_HALF, -CUBE_HALF},
-    {-CUBE_HALF, -CUBE_HALF,  CUBE_HALF},
-    { CUBE_HALF, -CUBE_HALF,  CUBE_HALF},
-    { CUBE_HALF,  CUBE_HALF,  CUBE_HALF},
-    {-CUBE_HALF,  CUBE_HALF,  CUBE_HALF},
-  };
-  static const uint8_t E[12][2] = {
-    {0,1},{1,2},{2,3},{3,0},
-    {4,5},{5,6},{6,7},{7,4},
-    {0,4},{1,5},{2,6},{3,7},
-  };
-
-  const float t = (float)now_ms * 0.001f;
-  const float ax = t * 0.41f;
-  const float ay = t * 0.59f;
-  const float az = t * 0.31f;
-  const float sax = sinf(ax), cax = cosf(ax);
-  const float say = sinf(ay), cay = cosf(ay);
-  const float saz = sinf(az), caz = cosf(az);
-
-  float sx[8], sy[8];
-  for (int i = 0; i < 8; i++) {
-    float x = V[i][0], y = V[i][1], z = V[i][2];
-    float y2 = y * cax - z * sax;
-    float z2 = y * sax + z * cax;
-    y = y2; z = z2;
-    float x2 = x * cay + z * say;
-    z2      = -x * say + z * cay;
-    x = x2; z = z2;
-    x2 = x * caz - y * saz;
-    y2 = x * saz + y * caz;
-    x = x2; y = y2;
-    const float pd = PROJ_D / (PROJ_D + z);
-    const float qx = (float)CX + x * pd;
-    const float qy = (float)CY + y * pd;
-    sx[i] = (float)(((int)qx / BLOCK_PX) * BLOCK_PX);
-    sy[i] = (float)(((int)qy / BLOCK_PX) * BLOCK_PX);
-  }
-
-  const float gt = (float)now_ms * 0.00065f;
-  const float env = sinf(gt) * sinf(gt * 2.7f);
-  const float burst = (env > 0.78f) ? (env - 0.78f) * 8.0f : 0.0f;
-  const int base = 5;
-  const int jR = (int)random(-2, 3) + (int)(burst * (int)random(-3, 4));
-  const int jB = (int)random(-2, 3) + (int)(burst * (int)random(-3, 4));
-  const int jyR = (int)random(-1, 2) + (int)(burst * (int)random(-3, 4));
-  const int jyB = (int)random(-1, 2) + (int)(burst * (int)random(-3, 4));
-  const int dxR = -base + jR - (int)(burst * 5.0f);
-  const int dxB =  base + jB + (int)(burst * 5.0f);
-  const int dyR = jyR + (int)(sinf((float)now_ms * 0.0031f) * burst * 4.0f);
-  const int dyB = jyB - (int)(sinf((float)now_ms * 0.0037f) * burst * 4.0f);
-
-  auto draw_segment = [&](float x0, float y0, float x1, float y1,
-                          int ox, int oy, uint16_t col) {
-    const float ddx = x1 - x0, ddy = y1 - y0;
-    const float len = sqrtf(ddx * ddx + ddy * ddy);
-    const int n = ((int)(len / (float)BLOCK_PX)) > 0
-                    ? (int)(len / (float)BLOCK_PX) : 1;
-    for (int i = 0; i <= n; i++) {
-      const float u = (float)i / (float)n;
-      const int px = (((int)(x0 + ddx * u)) / BLOCK_PX) * BLOCK_PX + ox;
-      const int py = (((int)(y0 + ddy * u)) / BLOCK_PX) * BLOCK_PX + oy;
-      c->fillRect(px, py, BLOCK_PX, BLOCK_PX, col);
-    }
-  };
-
-  auto draw_cube = [&](int ox, int oy, uint16_t col) {
-    for (int e = 0; e < 12; e++) {
-      const int a = E[e][0], b = E[e][1];
-      draw_segment(sx[a], sy[a], sx[b], sy[b], ox, oy, col);
-    }
-  };
-
-  draw_cube(dxR, dyR, 0xF800);
-  draw_cube(dxB, dyB, 0x001F);
-  draw_cube(0,    0,   0xFFFF);
-}
-
 // ---- celebration ----
 static void render_celebration(uint32_t elapsed) {
   Arduino_Canvas* c = display::canvas();
@@ -853,6 +843,90 @@ static void render_celebration(uint32_t elapsed) {
   }
 }
 
+// ---- short message overlay ----
+// Full-screen blackout with the text centred + an effect animation in
+// the sender's activity colour. Three effect IDs:
+//   PULSE   — one breathing ring around the text
+//   SPARKLE — small twinkling dots scattered across the disc
+//   RIPPLE  — three concentric expanding rings, phase-staggered
+// Alpha ramps in over MSG_FADE_IN_MS, holds, then ramps out for
+// MSG_FADE_OUT_MS before the overlay clears.
+static void render_message() {
+  Arduino_Canvas* c = display::canvas();
+  c->fillScreen(0x0000);
+
+  const uint32_t elapsed = millis() - s_msg_start_ms;
+  float alpha = 1.0f;
+  if (elapsed < MSG_FADE_IN_MS) {
+    alpha = (float)elapsed / (float)MSG_FADE_IN_MS;
+  } else if (!s_msg_persist && elapsed > MSG_TOTAL_MS - MSG_FADE_OUT_MS) {
+    // Persistent overlays (inbound from partner) skip the fade-out and
+    // sit at full opacity until dismissed by tap.
+    alpha = (float)(MSG_TOTAL_MS - elapsed) / (float)MSG_FADE_OUT_MS;
+  }
+  if (alpha < 0.0f) alpha = 0.0f;
+  if (alpha > 1.0f) alpha = 1.0f;
+
+  // ---- effect (drawn behind the text) ----
+  if (s_msg_effect == MSG_FX_PULSE) {
+    const float phase = (float)(elapsed % 1600) / 1600.0f * TAU;
+    const float breath = 0.35f + 0.40f * sinf(phase);
+    const uint16_t col = fade_565(s_msg_color, alpha * breath);
+    c->drawCircle(CX, CY, 105, col);
+    c->drawCircle(CX, CY, 106, col);
+    c->drawCircle(CX, CY, 107, col);
+  } else if (s_msg_effect == MSG_FX_SPARKLE) {
+    // Reseed every ~150 ms so dots step rather than scintillate frame
+    // by frame. Each dot is filtered to stay inside the round bezel
+    // (otherwise the bottom corners would draw outside the visible area).
+    randomSeed((unsigned long)(elapsed / 150) + 1);
+    const uint16_t col = fade_565(s_msg_color, alpha);
+    for (int i = 0; i < 18; i++) {
+      const int x = (int)random(10, 230);
+      const int y = (int)random(10, 230);
+      const int dx = x - CX, dy = y - CY;
+      if (dx * dx + dy * dy > 115 * 115) continue;
+      const int r = (int)random(1, 4);
+      c->fillCircle(x, y, r, col);
+    }
+  } else {  // MSG_FX_RIPPLE
+    constexpr int RINGS = 3;
+    constexpr float PERIOD_MS = 1500.0f;
+    for (int i = 0; i < RINGS; i++) {
+      const float off = (float)i / (float)RINGS;
+      const float t   = fmodf((float)elapsed / PERIOD_MS + off, 1.0f);
+      const int   r   = (int)(t * 115.0f);
+      if (r < 4) continue;
+      const uint16_t col = fade_565(s_msg_color, alpha * (1.0f - t) * 0.9f);
+      c->drawCircle(CX, CY, r,     col);
+      c->drawCircle(CX, CY, r + 1, col);
+    }
+  }
+
+  // ---- text overlay ----
+  // size 2 for short messages (more impact), size 1 once we'd overflow
+  // the round bezel horizontally. Built-in 5×7 font; spacing ≈6 px at
+  // size 1, ≈12 px at size 2.
+  const int len = (int)strlen(s_msg_text);
+  if (len > 0) {
+    const int size   = (len <= 16) ? 2 : 1;
+    const int char_w = (size == 2) ? 12 : 6;
+    const int tw     = len * char_w;
+    c->setFont(NULL);
+    c->setTextSize(size);
+    c->setTextColor(fade_565(0xFFFF, alpha));
+    c->setCursor(CX - tw / 2, CY - (size == 2 ? 7 : 4));
+    c->print(s_msg_text);
+  }
+
+  // Dismiss hint at the bottom — fades in along with the rest.
+  c->setFont(NULL);
+  c->setTextSize(1);
+  c->setTextColor(fade_565(pack565(120, 120, 140), alpha * 0.55f));
+  c->setCursor(78, 220);
+  c->print("tap to dismiss");
+}
+
 // ---- verbose ----
 static void render_verbose() {
   Arduino_Canvas* c = display::canvas();
@@ -874,7 +948,7 @@ static void render_verbose() {
   c->setCursor(60, 44); c->print(buf);
 
   snprintf(buf, sizeof(buf), "me:%u  they:%u  seen:%s",
-           s_my_displayed, s_partner_displayed,
+           s_my_value, s_partner_value,
            s_partner_seen ? "y" : "n");
   c->setCursor(40, 56); c->print(buf);
 
@@ -918,24 +992,6 @@ static void render_dial() {
   s_rendered_mine    = round_mine;
   s_rendered_partner = round_partner;
 
-  // Streak counter — small "Nd" above the centre icon, visible when the
-  // current streak has crossed at least one full 24-hour boundary. Sits
-  // in the space between the inner arc (which curves to y≈30 at top) and
-  // the glyph (which starts at y≈80). The idle clock that used to live
-  // at the bottom is gone — the streak replaces it as the ambient
-  // "we're doing this together" indicator.
-  const uint32_t streak = streak_days();
-  if (streak > 0) {
-    char buf[12];
-    snprintf(buf, sizeof(buf), "%lud", (unsigned long)streak);
-    c->setFont(NULL);
-    c->setTextSize(1);
-    c->setTextColor(pack565(190, 190, 210));
-    const int text_w = (int)strlen(buf) * 6;
-    c->setCursor(CX - text_w / 2, 68);
-    c->print(buf);
-  }
-
   // Centre glyph = partner's activity. Only drawn once we've actually
   // received their retained activity payload — until then the centre stays
   // dark so a fresh pair doesn't look like the partner is showing "coffee"
@@ -958,22 +1014,35 @@ static void render_dial() {
                     s_partner_activity.fg);
   }
 
+  // Poke / wave — expanding ring fading outward from the centre in the
+  // sender's activity colour. Drawn after the centre glyph so it reads
+  // as a momentary overlay, not part of the static face.
+  if (s_poke_start_ms != 0) {
+    const uint32_t pe = millis() - s_poke_start_ms;
+    if (pe < POKE_DUR_MS) {
+      const float t = (float)pe / (float)POKE_DUR_MS;
+      const int   r = POKE_R_START + (int)(t * (float)(POKE_R_END - POKE_R_START));
+      const uint16_t col = fade_565(s_poke_color, 1.0f - t);
+      c->drawCircle(CX, CY, r,     col);
+      c->drawCircle(CX, CY, r + 1, col);
+    }
+  }
+
   // Mini self-activity below the centre — at 40×40 (half size). Lets me
   // see what I'm currently broadcasting without going to the picker or
   // web UI. Sits in the bottom-arc gap (6 o'clock cutout) with a small
   // gap above the status dot at y=221.
   //
   // Colour:
-  //   - Unacknowledged (default after any change to my activity) →
-  //     vibrant, in my activity's fg colour
-  //   - Acknowledged (partner has touched since I last changed activity) →
-  //     muted grey, so "they saw it" reads as a calm visual stand-down
+  //   - Vibrant (my activity's fg) until partner has rated by dragging
+  //     their bar above 0
+  //   - Muted grey once partner's outer arc is > 0, so "they saw it"
+  //     reads as a calm visual stand-down
   if (s_my_glyph_idx >= 0) {
     constexpr int MINI_SZ = 40;
-    constexpr int MINI_Y  = 174;  // top edge — glyph spans y=174..214
-    const uint16_t mini_fg = s_mini_acknowledged
-        ? pack565(95, 95, 110)   // soft slate grey
-        : s_my_activity.fg;
+    constexpr int MINI_Y  = 174;
+    const bool acked = (s_partner_value > 0);
+    const uint16_t mini_fg = acked ? pack565(95, 95, 110) : s_my_activity.fg;
     blit_glyph_half(CX - MINI_SZ / 2, MINI_Y,
                     icon_data(s_my_activity.set, s_my_glyph_idx),
                     mini_fg);
@@ -1000,23 +1069,20 @@ static void render_dial() {
                   fade_565(base, status_alpha));
   }
 
-  // Tap pulse — single ring expanding from the tap point, fading out.
-  if (s_tap_pulse_start_ms != 0) {
-    const uint32_t pe = millis() - s_tap_pulse_start_ms;
-    if (pe < TAP_PULSE_DUR_MS) {
-      const float t  = (float)pe / (float)TAP_PULSE_DUR_MS;
-      const int   pr = 10 + (int)(t * (float)(TAP_PULSE_MAX_R - 10));
-      const uint16_t pc = fade_565(s_tap_pulse_color, 1.0f - t);
-      c->drawCircle(s_tap_pulse_x, s_tap_pulse_y, pr,     pc);
-      c->drawCircle(s_tap_pulse_x, s_tap_pulse_y, pr + 1, pc);
-    }
-  }
 }
 
 // ---- render dispatch ----
 static void render() {
   if (s_verbose_mode) {
     render_verbose();
+    display::push();
+    return;
+  }
+  // Message overlay outranks celebration + picker — it's a deliberate
+  // partner-initiated event and shouldn't be hidden behind automatic
+  // visuals. Tap dismisses early; auto-clears at MSG_TOTAL_MS.
+  if (s_msg_start_ms != 0) {
+    render_message();
     display::push();
     return;
   }
@@ -1027,12 +1093,6 @@ static void render() {
   }
   if (s_picker_mode) {
     render_radial_picker();
-    display::push();
-    return;
-  }
-  const uint32_t idle_ms = millis() - s_last_touch_ms;
-  if (idle_ms >= IDLE_SCREENSAVER_MS) {
-    render_screensaver(millis());
     display::push();
     return;
   }
@@ -1049,14 +1109,11 @@ static String build_heartbeat_json() {
   doc["wifi"]       = wifi_mgr::is_connected();
   doc["rssi"]       = wifi_mgr::is_connected() ? (int)WiFi.RSSI() : 0;
   doc["mqtt"]       = mqtt_bus::is_connected();
-  doc["me_fresh"]      = s_my_displayed;
-  doc["partner_fresh"] = s_partner_displayed;
+  doc["me_value"]      = s_my_value;
+  doc["partner_value"] = s_partner_value;
   doc["partner_seen"]  = s_partner_seen;
-  doc["my_touch_ts"]      = s_my_touch_ts;
-  doc["partner_touch_ts"] = s_partner_touch_ts;
-  doc["streak_days"]      = streak_days();
-  doc["idle_s"]     = (uint32_t)((millis() - s_last_touch_ms) / 1000);
-  doc["did"]        = mqtt_bus::device_id();
+  doc["idle_s"]        = (uint32_t)((millis() - s_last_touch_ms) / 1000);
+  doc["did"]           = mqtt_bus::device_id();
   String out;
   serializeJson(doc, out);
   return out;
@@ -1082,66 +1139,38 @@ static void heartbeat_tick() {
 
 // ---- public API ----
 void begin() {
-  s_my_touch_ts  = prefs::my_touch_ts_get();
-  s_my_displayed = compute_freshness(s_my_touch_ts);
-  s_my_animated  = (float)s_my_displayed;
+  s_my_value     = prefs::my_value_get();
+  if (s_my_value > 100) s_my_value = 100;
+  s_my_animated  = (float)s_my_value;
 
-  s_partner_touch_ts  = 0;
-  s_partner_seen      = false;
-  s_partner_act_seen  = false;
-  s_partner_displayed = 0;
+  s_partner_value     = 0;
   s_partner_animated  = 0.0f;
+  s_partner_seen      = false;
+  s_partner_val_seen  = false;
+  s_partner_act_seen  = false;
 
-  s_anim_last_ms       = millis();
-  s_rendered_mine      = 255;
-  s_rendered_partner   = 255;
-  s_last_decay_redraw  = millis();
-  s_status_last        = STATUS_RED;
-  s_status_appeared_ms = millis();
-  s_last_touch_ms      = millis();
+  s_anim_last_ms          = millis();
+  s_rendered_mine         = 255;
+  s_rendered_partner      = 255;
+  s_last_periodic_redraw  = millis();
+  s_status_last           = STATUS_RED;
+  s_status_appeared_ms    = millis();
+  s_last_touch_ms         = millis();
 
   load_settings();
   display::set_brightness(s_brightness);
   load_slots();
   load_my_activity();
-  s_streak_start_ts = prefs::streak_start_ts_get();
 
   s_dirty = true;
 
-  Serial.printf("[presence] begin: my_ts=%lu fresh=%u activity=%s:%s streak_anchor=%lu\n",
-                (unsigned long)s_my_touch_ts, s_my_displayed,
-                set_field_name(s_my_activity.set), s_my_activity.name,
-                (unsigned long)s_streak_start_ts);
+  Serial.printf("[presence] begin: my_value=%u activity=%s:%s\n",
+                s_my_value,
+                set_field_name(s_my_activity.set), s_my_activity.name);
 }
 
 void set_paused(bool paused) { s_paused = paused; }
 bool is_paused()             { return s_paused; }
-
-// Record a fresh local touch. Sets my freshness anchor to "now", snaps the
-// animated inner arc to 100, persists, and publishes retained over MQTT so
-// the partner sees the right freshness on next connect.
-static void commit_tap(int tap_x, int tap_y) {
-  if (clock_synced()) {
-    s_my_touch_ts = epoch_now();
-    prefs::my_touch_ts_set(s_my_touch_ts);
-    publish_touch(s_my_touch_ts);
-  } else {
-    // Pre-sync: keep a millis-based anchor; promote to real ts + republish
-    // once NTP catches up. See promote_pre_sync_touch().
-    s_pre_sync_touch_ms = millis();
-    plog("tap (pre-sync) — deferred publish");
-  }
-  s_my_displayed = 100;
-  s_my_animated  = 100.0f;
-  s_tap_pulse_start_ms = millis();
-  s_tap_pulse_x        = tap_x;
-  s_tap_pulse_y        = tap_y;
-  s_tap_pulse_color    = s_my_activity.fg ? s_my_activity.fg : 0xFFFF;
-  // Any local tap counts as acknowledging the partner-activity pulse —
-  // the user looked at the dial and acted.
-  s_partner_pulse_active = false;
-  s_dirty = true;
-}
 
 void tick() {
   // OTA upload + debug screenshot endpoint borrow the canvas; bail before
@@ -1157,8 +1186,47 @@ void tick() {
 
   if (pressed) { s_press_last_x = tx; s_press_last_y = ty; }
 
-  // Press start: provisionally bump idle (so screen wakes); remember the
-  // pre-press idle so the release path can undo it if this was phantom.
+  // Message-overlay path: while the overlay is showing, any press
+  // dismisses it and is otherwise consumed (no drag, no tap chain, no
+  // picker open). The dismiss block self-contains its render so we
+  // don't fall through into the normal gesture FSM (which would let a
+  // dismiss-tap accidentally engage a drag or commit a value change).
+  //
+  // We do drive the overlay's animation here — auto-expiry + dirty
+  // marking — and call render() directly. The rest of tick() (mutual
+  // celebration, heartbeat, SSE, status dot) is skipped for the 6 s
+  // overlay window; the overlay covers everything anyway.
+  if (s_msg_start_ms != 0) {
+    if (pressed && !s_was_pressed) {
+      s_msg_start_ms = 0;
+      s_dirty = true;
+      plog("msg dismissed by tap");
+    }
+    s_was_pressed = pressed;
+    // Auto-clear at the end of the overlay's lifetime — but only for
+    // the sender's local echo. Inbound (persist=true) waits for the
+    // user's tap; we don't want partner's words timing out unseen.
+    if (s_msg_start_ms != 0 && !s_msg_persist
+        && (now_ms - s_msg_start_ms) >= MSG_TOTAL_MS) {
+      s_msg_start_ms = 0;
+      s_dirty = true;
+    }
+    // Keep dirty while the overlay is still up — the effects animate
+    // continuously so each frame needs a fresh redraw.
+    if (s_msg_start_ms != 0) {
+      s_dirty = true;
+    }
+    if (s_dirty) {
+      render();
+      s_dirty = false;
+    }
+    return;
+  }
+
+  // Press start: bump activity timestamp (heartbeat idle_s); remember the
+  // pre-press idle ms so the release path can roll it back if this was
+  // a phantom edge. Captures drag anchor (= current value) so subsequent
+  // motion is relative to wherever the bar was when the finger landed.
   if (pressed && !s_was_pressed) {
     s_idle_at_press_start = now_ms - s_last_touch_ms;
     s_last_touch_ms = now_ms;
@@ -1167,6 +1235,14 @@ void tick() {
     s_press_start_ms = now_ms;
     s_press_last_x   = tx;
     s_press_last_y   = ty;
+    s_drag_mode      = DRAG_NONE;
+    s_drag_anchor    = s_my_value;
+    // Press of any kind dismisses the partner-activity pulse — looking
+    // and touching counts as acknowledgement.
+    if (s_partner_pulse_active) {
+      s_partner_pulse_active = false;
+      s_dirty = true;
+    }
     s_dirty = true;
   } else if (pressed && s_was_pressed) {
     const int dx  = tx - s_press_start_x;
@@ -1175,7 +1251,7 @@ void tick() {
     const int ady = abs(dy);
 
     // Long-press while still near the press point → open radial picker.
-    if (!s_picker_mode && !s_celebrating
+    if (!s_picker_mode && !s_celebrating && s_drag_mode == DRAG_NONE
         && adx < DRAG_ENGAGE_PX && ady < DRAG_ENGAGE_PX
         && (now_ms - s_press_start_ms) >= LONG_PRESS_MS) {
       s_picker_mode  = true;
@@ -1183,23 +1259,46 @@ void tick() {
       s_dirty        = true;
       plog("picker open");
     }
+
     if (s_picker_mode) {
       const int new_hover = compute_wedge(tx, ty);
       if (new_hover != s_picker_hover) {
         s_picker_hover = new_hover;
         s_dirty = true;
       }
+    } else if (!s_celebrating) {
+      // Engage drag once we've crossed the threshold. We commit to
+      // VERTICAL only when vertical movement dominates — horizontal
+      // motion is ignored (no horizontal gesture mapped).
+      if (s_drag_mode == DRAG_NONE
+          && (adx >= DRAG_ENGAGE_PX || ady >= DRAG_ENGAGE_PX)
+          && ady > adx) {
+        s_drag_mode = DRAG_VERTICAL;
+      }
+      if (s_drag_mode == DRAG_VERTICAL) {
+        // Upward drag (negative dy) raises the value; downward lowers it.
+        const int delta_pct = -dy / SENS_PX_PER_PERCENT;
+        int next = (int)s_drag_anchor + delta_pct;
+        if (next < 0)   next = 0;
+        if (next > 100) next = 100;
+        if ((uint8_t)next != s_my_value) {
+          s_my_value    = (uint8_t)next;
+          s_my_animated = (float)s_my_value;  // snap while dragging
+          s_dirty       = true;
+        }
+      }
     }
   } else if (!pressed && s_was_pressed) {
     // ---- release ----
-    // Phantom-touch filter: a very brief, motionless press is almost
-    // certainly a CST816S spurious edge. Roll the idle counter back so
-    // the screensaver still has a chance to trigger on noisier units.
     const uint32_t hold_ms = now_ms - s_press_start_ms;
     const int adx = abs(s_press_last_x - s_press_start_x);
     const int ady = abs(s_press_last_y - s_press_start_y);
     const bool meaningful = (hold_ms >= 30) || (adx > 5) || (ady > 5);
+
     if (!meaningful && !s_picker_mode) {
+      // Phantom-touch filter: a very brief, motionless press is almost
+      // certainly a CST816S spurious edge. Roll back the idle counter so
+      // the heartbeat's idle_s field stays honest on noisier units.
       s_last_touch_ms = now_ms - s_idle_at_press_start;
       plog("ignore phantom touch %lums (%dx%dpx)",
            (unsigned long)hold_ms, adx, ady);
@@ -1223,17 +1322,23 @@ void tick() {
       s_picker_mode  = false;
       s_picker_hover = -1;
       s_dirty        = true;
+    } else if (s_drag_mode == DRAG_VERTICAL) {
+      // Drag commit: persist + publish. The value was being updated live
+      // during the drag, so no recompute here — just write through.
+      prefs::my_value_set(s_my_value);
+      publish_my_value();
+      plog("drag → my_value=%u", (unsigned)s_my_value);
     } else {
-      // Tap. In verbose mode any tap exits without recording. Otherwise we
-      // commit the touch immediately (instant feel) AND tally a chain — a
-      // 5-tap chain inside TAP_CHAIN_WINDOW_MS each toggles verbose.
+      // Tap. In verbose mode any tap exits without doing anything else.
+      // Otherwise the tap chain accumulates and is committed once the
+      // TAP_CHAIN_WINDOW closes — that's how we disambiguate "double
+      // tap = poke" from "5×tap = verbose" without acting prematurely.
       if (s_verbose_mode) {
         s_verbose_mode = false;
         s_tap_chain = 0;
         s_last_tap_release_ms = 0;
         s_dirty = true;
       } else {
-        commit_tap(s_press_last_x, s_press_last_y);
         if (s_last_tap_release_ms != 0
             && (now_ms - s_last_tap_release_ms) < TAP_CHAIN_WINDOW_MS) {
           s_tap_chain++;
@@ -1241,57 +1346,44 @@ void tick() {
           s_tap_chain = 1;
         }
         s_last_tap_release_ms = now_ms;
-        if (s_tap_chain >= 5) {
-          plog("verbose mode on (5x tap)");
-          s_verbose_mode = true;
-          s_tap_chain = 0;
-          s_last_tap_release_ms = 0;
-          s_dirty = true;
-        }
       }
     }
+    s_drag_mode = DRAG_NONE;
   }
   s_was_pressed = pressed;
 
-  // ---- pre-sync tap promotion once NTP catches up ----
-  if (s_pre_sync_touch_ms != 0 && clock_synced()) {
-    promote_pre_sync_touch();
-  }
-
-  // ---- recompute decayed targets ----
-  s_my_displayed      = compute_my_displayed();
-  s_partner_displayed = compute_freshness(s_partner_touch_ts);
-
-  // ---- streak bookkeeping (strict: either bar at 0 resets) ----
-  // Only evaluate once we have a real epoch clock AND both sides have at
-  // least one anchor (mine from NVS or this session, partner's via the
-  // retained `touch/<DID>` replay on connect). Without the guard, every
-  // boot would briefly see partner_touch_ts==0 → reset the streak before
-  // the retained payload arrives.
-  if (clock_synced() && s_my_touch_ts != 0 && s_partner_touch_ts != 0) {
-    const bool both_nonzero = (s_my_displayed > 0) && (s_partner_displayed > 0);
-    if (both_nonzero && s_streak_start_ts == 0) {
-      s_streak_start_ts = epoch_now();
-      prefs::streak_start_ts_set(s_streak_start_ts);
-      plog("streak started");
-    } else if (!both_nonzero && s_streak_start_ts != 0) {
-      const uint32_t had = (epoch_now() - s_streak_start_ts) / 86400u;
-      plog("streak broke at %lud", (unsigned long)had);
-      s_streak_start_ts = 0;
-      prefs::streak_start_ts_set(0);
-      s_dirty = true;  // streak counter on dial disappears
+  // ---- deferred tap-chain commit ----
+  // Fires once the window closes with no further taps. Single tap is
+  // intentionally inert. 2 → poke. 5+ → verbose toggle.
+  if (s_last_tap_release_ms != 0
+      && (now_ms - s_last_tap_release_ms) > TAP_CHAIN_WINDOW_MS) {
+    if (s_tap_chain == 2) {
+      const uint16_t col = s_my_activity.fg ? s_my_activity.fg : 0xFFFF;
+      trigger_poke(col);
+      publish_poke();
+      plog("double-tap → poke");
+    } else if (s_tap_chain >= 5) {
+      plog("verbose mode on (%dx tap)", s_tap_chain);
+      s_verbose_mode = true;
+      s_dirty = true;
     }
+    s_tap_chain = 0;
+    s_last_tap_release_ms = 0;
   }
 
-  // ---- ease animated values toward targets ----
+  // ---- ease animated values toward targets (the raw uint8 values) ----
+  // Mine is snapped instantly during a drag; partner's eases in from
+  // wherever they currently are toward whatever they last published.
   const uint32_t now_anim_ms = millis();
   const float dt = (float)(now_anim_ms - s_anim_last_ms) / 1000.0f;
-  s_anim_last_ms = now_anim_ms;
+  s_anim_last_ms = now_ms;
   const float k = (dt <= 0.0f) ? 0.0f : (1.0f - expf(-dt / ANIM_TAU_SEC));
-  s_my_animated      += ((float)s_my_displayed      - s_my_animated)      * k;
-  s_partner_animated += ((float)s_partner_displayed - s_partner_animated) * k;
-  if (fabsf((float)s_my_displayed      - s_my_animated)      < 0.5f) s_my_animated      = (float)s_my_displayed;
-  if (fabsf((float)s_partner_displayed - s_partner_animated) < 0.5f) s_partner_animated = (float)s_partner_displayed;
+  if (s_drag_mode != DRAG_VERTICAL) {
+    s_my_animated += ((float)s_my_value - s_my_animated) * k;
+    if (fabsf((float)s_my_value - s_my_animated) < 0.5f) s_my_animated = (float)s_my_value;
+  }
+  s_partner_animated += ((float)s_partner_value - s_partner_animated) * k;
+  if (fabsf((float)s_partner_value - s_partner_animated) < 0.5f) s_partner_animated = (float)s_partner_value;
 
   const uint8_t round_mine    = (uint8_t)lroundf(s_my_animated);
   const uint8_t round_partner = (uint8_t)lroundf(s_partner_animated);
@@ -1321,12 +1413,12 @@ void tick() {
   // Hysteresis: armed only when at least one side has dipped MUTUAL_THR-5
   // below the trigger, so a single tap near the line doesn't fire twice.
   const uint8_t rearm_below = s_mutual_threshold > 5 ? s_mutual_threshold - 5 : 0;
-  if (s_my_displayed < rearm_below || s_partner_displayed < rearm_below) {
+  if (s_my_value < rearm_below || s_partner_value < rearm_below) {
     s_celebration_armed = true;
   }
   if (s_celebration_armed && !s_celebrating
-      && s_my_displayed      >= s_mutual_threshold
-      && s_partner_displayed >= s_mutual_threshold) {
+      && s_my_value      >= s_mutual_threshold
+      && s_partner_value >= s_mutual_threshold) {
     s_celebration_armed  = false;
     s_celebrating        = true;
     s_celebrate_start_ms = now_anim_ms;
@@ -1335,7 +1427,7 @@ void tick() {
             ? s_partner_activity.fg
             : (s_my_activity.fg ? s_my_activity.fg : 0xFFFF);
     s_dirty = true;
-    plog("mutual high mine=%u they=%u", s_my_displayed, s_partner_displayed);
+    plog("mutual high mine=%u they=%u", s_my_value, s_partner_value);
   }
   if (s_celebrating) {
     s_dirty = true;
@@ -1345,33 +1437,31 @@ void tick() {
     }
   }
 
-  // Tap pulse alive → keep dirty so it animates out.
-  if (s_tap_pulse_start_ms != 0) {
-    if ((now_anim_ms - s_tap_pulse_start_ms) < TAP_PULSE_DUR_MS) {
-      s_dirty = true;
-    } else {
-      s_tap_pulse_start_ms = 0;
-    }
-  }
-
   // Partner-activity pulse breathes until tap dismisses it — mark dirty
   // every tick while active so the sin envelope animates smoothly.
   if (s_partner_pulse_active) {
     s_dirty = true;
   }
 
-  // Idle states animate themselves; keep dirty so they update.
-  const uint32_t idle_now = now_anim_ms - s_last_touch_ms;
-  if (idle_now >= IDLE_SCREENSAVER_MS) {
-    s_dirty = true;  // cube spins
-  } else {
-    // Active dial face. Periodic dirty so the slow decay reads as visible
-    // motion (§3.3) and the streak counter rolls over at day boundaries
-    // without waiting for the next external event.
-    if (now_anim_ms - s_last_decay_redraw >= DECAY_REDRAW_MS) {
-      s_last_decay_redraw = now_anim_ms;
+  // Poke ring → keep dirty while it animates; auto-clear once expired.
+  if (s_poke_start_ms != 0) {
+    if ((now_anim_ms - s_poke_start_ms) < POKE_DUR_MS) {
       s_dirty = true;
+    } else {
+      s_poke_start_ms = 0;
     }
+  }
+
+  // Message overlay animation + expiry is handled in the dismiss block
+  // at the top of tick() — it self-contains its render and early-returns,
+  // so this section is only reached when no overlay is active.
+
+  // Periodic dirty so the slow decay reads as visible motion (§3.3)
+  // and the streak counter rolls over at day boundaries without waiting
+  // for the next external event.
+  if (now_anim_ms - s_last_periodic_redraw >= PERIODIC_REDRAW_MS) {
+    s_last_periodic_redraw = now_anim_ms;
+    s_dirty = true;
   }
 
   // Periodic verbose refresh so the "Xs ago" stamps tick.
@@ -1392,8 +1482,8 @@ void tick() {
   // Live preview push (~10 Hz throttle in web.cpp).
   if (web::should_push_state()) {
     JsonDocument st;
-    st["me_freshness"]      = s_my_displayed;
-    st["partner_freshness"] = s_partner_displayed;
+    st["me_value"]      = s_my_value;
+    st["partner_value"] = s_partner_value;
     {
       JsonObject m = st["my_activity"].to<JsonObject>();
       m["set"]  = set_field_name(s_my_activity.set);
@@ -1407,7 +1497,6 @@ void tick() {
       p["fg"]   = s_partner_activity.fg;
     }
     st["partner_seen"] = s_partner_seen;
-    st["streak_days"]  = streak_days();
     st["status"]       = (s_status_last == STATUS_GREEN ? "green" :
                          (s_status_last == STATUS_ORANGE ? "orange" : "red"));
     String j;
@@ -1419,18 +1508,27 @@ void tick() {
 // ---- MQTT plumbing ----
 
 void on_mqtt(const String& topic, const String& payload) {
-  const String touch_pref = mqtt_bus::topic("touch/");
+  const String value_pref = mqtt_bus::topic("value/");
   const String act_pref   = mqtt_bus::topic("activity/");
   const String hb_pref    = mqtt_bus::topic("heartbeat/");
   const String pres_pref  = mqtt_bus::topic("presence/");
-  const String slots_topic = mqtt_bus::topic("slots");
+  const String poke_pref  = mqtt_bus::topic("poke/");
+  const String msg_pref   = mqtt_bus::topic("msg/");
+  const String slots_topic  = mqtt_bus::topic("slots");
+  const String colors_topic = mqtt_bus::topic("colors");
+  const String mutual_topic = mqtt_bus::topic("mutual");
 
-  const bool is_touch = topic.startsWith(touch_pref);
-  const bool is_act   = topic.startsWith(act_pref);
-  const bool is_hb    = topic.startsWith(hb_pref);
-  const bool is_pres  = topic.startsWith(pres_pref);
-  const bool is_slots = (topic == slots_topic);
-  if (!is_touch && !is_act && !is_hb && !is_pres && !is_slots) return;
+  const bool is_value  = topic.startsWith(value_pref);
+  const bool is_act    = topic.startsWith(act_pref);
+  const bool is_hb     = topic.startsWith(hb_pref);
+  const bool is_pres   = topic.startsWith(pres_pref);
+  const bool is_poke   = topic.startsWith(poke_pref);
+  const bool is_msg    = topic.startsWith(msg_pref);
+  const bool is_slots  = (topic == slots_topic);
+  const bool is_colors = (topic == colors_topic);
+  const bool is_mutual = (topic == mutual_topic);
+  if (!is_value && !is_act && !is_hb && !is_pres && !is_poke && !is_msg
+      && !is_slots && !is_colors && !is_mutual) return;
 
   if (is_hb) {
     const String from = topic.substring(hb_pref.length());
@@ -1454,24 +1552,52 @@ void on_mqtt(const String& topic, const String& payload) {
     return;
   }
 
-  if (is_touch) {
-    const String from = topic.substring(touch_pref.length());
+  if (is_poke) {
+    const String from = topic.substring(poke_pref.length());
     if (from == mqtt_bus::device_id()) return;
     JsonDocument doc;
     if (deserializeJson(doc, payload)) return;
-    const uint32_t ts_in = doc["ts"] | 0u;
-    s_partner_touch_ts = ts_in;
-    s_partner_seen     = true;
-    s_partner_displayed = compute_freshness(s_partner_touch_ts);
-    // Partner touch = acknowledgement of whatever activity I'm currently
-    // broadcasting. The mini self-icon fades to grey until I next change
-    // my activity (which resets it to "unacknowledged" again).
-    s_mini_acknowledged = true;
-    // Partner touch also wakes our idle ladder — them reaching out is
-    // also a signal we should be looking at the dial.
+    // Fall back to partner's activity colour if the sender's payload
+    // didn't include one (e.g. older firmware on the other side).
+    const int fg = doc["fg"] | (int)s_partner_activity.fg;
+    trigger_poke((uint16_t)(fg & 0xFFFF));
+    plog("rx poke %s", from.c_str());
+    return;
+  }
+
+  if (is_msg) {
+    const String from = topic.substring(msg_pref.length());
+    if (from == mqtt_bus::device_id()) return;
+    JsonDocument doc;
+    if (deserializeJson(doc, payload)) return;
+    const char* text = doc["text"]   | "";
+    const int   fx   = doc["effect"] | 0;
+    const int   fg   = doc["fg"]     | (int)s_partner_activity.fg;
+    if (fx < 0 || fx > 2) return;
+    // Persist on the receiver — waits for the user's tap to dismiss.
+    trigger_message(text, (uint8_t)fx, (uint16_t)(fg & 0xFFFF), /*persist=*/true);
+    plog("rx msg %s fx=%d [persist]", from.c_str(), fx);
+    return;
+  }
+
+  if (is_value) {
+    const String from = topic.substring(value_pref.length());
+    if (from == mqtt_bus::device_id()) return;
+    JsonDocument doc;
+    if (deserializeJson(doc, payload)) return;
+    const int v_in = doc["value"] | -1;
+    if (v_in < 0 || v_in > 100) {
+      Serial.printf("[presence] %s: value out of range (%d)\n", topic.c_str(), v_in);
+      return;
+    }
+    s_partner_value     = (uint8_t)v_in;
+    s_partner_seen      = true;
+    s_partner_val_seen  = true;
+    // Count the partner update as recent activity for the heartbeat's
+    // idle_s field; them reaching out is meaningful interaction too.
     s_last_touch_ms = millis();
     s_dirty = true;
-    plog("rx touch %s ts=%lu", from.c_str(), (unsigned long)ts_in);
+    plog("rx value %s v=%d", from.c_str(), v_in);
     return;
   }
 
@@ -1483,6 +1609,27 @@ void on_mqtt(const String& topic, const String& payload) {
       plog("rx slots applied");
     } else {
       plog("rx slots REJECTED");
+    }
+    return;
+  }
+
+  if (is_colors) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload)) return;
+    if (!doc.is<JsonObject>()) return;
+    if (apply_colors_payload(doc.as<JsonObject>())) {
+      plog("rx colors lo=%u hi=%u",
+           (unsigned)s_bars_low_color, (unsigned)s_bars_high_color);
+    }
+    return;
+  }
+
+  if (is_mutual) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload)) return;
+    if (!doc.is<JsonObject>()) return;
+    if (apply_mutual_payload(doc.as<JsonObject>())) {
+      plog("rx mutual %u", (unsigned)s_mutual_threshold);
     }
     return;
   }
@@ -1504,14 +1651,14 @@ void on_mqtt(const String& topic, const String& payload) {
       plog("rx activity %s:%s unknown glyph", set_field_name(set), nm);
       return;
     }
-    // Only treat as "new for the user's eyes" if the triple actually
-    // differs (or this is the first time we've seen partner's activity at
-    // all). On reconnect the broker replays the retained value unchanged —
-    // we don't want to pulse for that.
-    const bool is_change = !s_partner_act_seen
-                        || s_partner_activity.set != set
-                        || s_partner_activity.fg  != (uint16_t)fg
-                        || strcmp(s_partner_activity.name, nm) != 0;
+    // Detect a real change vs the retained replay on reconnect. The
+    // first-ever receive (was_seen==false) shouldn't reset my bar — it's
+    // just the initial state load, not a deliberate change from partner.
+    const bool was_seen = s_partner_act_seen;
+    const bool differs  = s_partner_activity.set != set
+                       || s_partner_activity.fg  != (uint16_t)fg
+                       || strcmp(s_partner_activity.name, nm) != 0;
+    const bool is_real_change = was_seen && differs;
     s_partner_activity.set = set;
     strncpy(s_partner_activity.name, nm, sizeof(s_partner_activity.name) - 1);
     s_partner_activity.name[sizeof(s_partner_activity.name) - 1] = '\0';
@@ -1519,30 +1666,38 @@ void on_mqtt(const String& topic, const String& payload) {
     s_partner_glyph_idx   = idx;
     s_partner_act_seen    = true;
     s_partner_seen        = true;
-    if (is_change) {
+    if (is_real_change) {
+      // New icon arrived — reset my bar so I re-rate against the new
+      // context. The breathing pulse around the centre draws attention.
       s_partner_pulse_active = true;
-      // Wake the screen — the point of the pulse is to draw attention,
-      // which only works if the screen is on the dial face (not the
-      // screensaver or clock).
+      set_my_value(0);
+      // Treat as "fresh interaction" for the heartbeat's idle_s field —
+      // partner reaching out is also a signal we should be looking at.
       s_last_touch_ms = millis();
     }
     s_dirty = true;
     plog("rx activity %s %s:%s%s", from.c_str(), set_field_name(set), nm,
-         is_change ? " [pulse]" : "");
+         is_real_change ? " [pulse+reset]" : "");
   }
 }
 
 void on_mqtt_connect() {
-  mqtt_bus::subscribe(mqtt_bus::topic("touch/+").c_str());
+  mqtt_bus::subscribe(mqtt_bus::topic("value/+").c_str());
   mqtt_bus::subscribe(mqtt_bus::topic("activity/+").c_str());
   mqtt_bus::subscribe(mqtt_bus::topic("heartbeat/+").c_str());
   mqtt_bus::subscribe(mqtt_bus::topic("presence/+").c_str());
+  mqtt_bus::subscribe(mqtt_bus::topic("poke/+").c_str());
+  mqtt_bus::subscribe(mqtt_bus::topic("msg/+").c_str());
   mqtt_bus::subscribe(mqtt_bus::topic("slots").c_str());
+  mqtt_bus::subscribe(mqtt_bus::topic("colors").c_str());
+  mqtt_bus::subscribe(mqtt_bus::topic("mutual").c_str());
   plog("mqtt connected; subs sent");
   // Republish our retained per-device state so a fresh broker picks us up.
-  // Slots are deliberately NOT republished — the broker's retained value
-  // (from whoever wrote last across the pair) is the source of truth.
-  if (s_my_touch_ts != 0) publish_touch(s_my_touch_ts);
+  // Shared topics (slots, colors, mutual) are deliberately NOT republished
+  // — the broker's retained value (from whoever wrote last across the
+  // pair) is the source of truth, so a fresh-NVS device adopts the pair's
+  // state instead of overwriting it with defaults.
+  publish_my_value();
   publish_my_activity();
 }
 
@@ -1577,6 +1732,30 @@ bool   apply_settings_json(const String& body) {
 }
 
 String heartbeat_json() { return build_heartbeat_json(); }
+
+bool send_message_json(const String& body) {
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return false;
+  if (!doc.is<JsonObject>()) return false;
+  const char* text  = doc["text"]   | (const char*)nullptr;
+  const char* fx_sv = doc["effect"] | (const char*)nullptr;
+  if (!text || !*text) return false;
+  if (strlen(text) > (size_t)MSG_TEXT_MAX) return false;
+  // Effect comes in as a string from the form ("pulse" | "sparkle" |
+  // "ripple"); map to the enum. Anything else is rejected so a typo
+  // doesn't silently fall back to a different effect.
+  uint8_t fx;
+  if      (fx_sv && strcmp(fx_sv, "pulse")   == 0) fx = MSG_FX_PULSE;
+  else if (fx_sv && strcmp(fx_sv, "sparkle") == 0) fx = MSG_FX_SPARKLE;
+  else if (fx_sv && strcmp(fx_sv, "ripple")  == 0) fx = MSG_FX_RIPPLE;
+  else return false;
+  // Local echo (so the sender sees their own message confirm) + publish.
+  // Sender's echo auto-fades after MSG_TOTAL_MS; the partner's overlay
+  // persists until they actively dismiss.
+  trigger_message(text, fx, s_my_activity.fg, /*persist=*/false);
+  publish_message(text, fx);
+  return true;
+}
 
 void log(const char* msg) {
   if (!msg) return;

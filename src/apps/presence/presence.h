@@ -50,10 +50,16 @@ namespace presence {
   String activity_json();
   bool   apply_activity_json(const String& body);
 
-  // Local settings: bar low/high colour, mutual threshold, decay hours,
-  // brightness. Not synced.
+  // Local settings: bar low/high colour, mutual threshold, brightness.
+  // Colours and mutual sync over MQTT; brightness stays per-device.
   String settings_json();
   bool   apply_settings_json(const String& body);
+
+  // Short message + effect, sent via the hidden /msg web page. Triggers
+  // a full-screen text overlay on partner's dial (and locally as
+  // confirmation). Validates length + effect name; returns false on bad
+  // input. Body: {"text": "...", "effect": "pulse|sparkle|ripple"}.
+  bool   send_message_json(const String& body);
 
   // Diagnostic snapshot — uptime, heap, wifi, mqtt, freshness, partner-seen.
   String heartbeat_json();
