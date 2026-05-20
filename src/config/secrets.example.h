@@ -31,7 +31,7 @@
 // DEVICE_ID is unique per device. Used as the suffix on per-device topics
 // (presence/<DID>, draw/clear/<DID>, draw/stroke/<DID>).
 #define PAIR_ID         "REPLACE_ME"   // e.g. random 8-char string, same on both devices
-#define DEVICE_ID       "REPLACE_ME"   // e.g. "kayden" / "friendname"
+#define DEVICE_ID       "REPLACE_ME"   // e.g. "you" / "partner"
 
 // ----- CA certificate (TLS) --------------------------------------------------
 // Default: Let's Encrypt's ISRG Root X1. If the broker uses Let's Encrypt with

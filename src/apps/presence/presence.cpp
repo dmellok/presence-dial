@@ -352,8 +352,8 @@ static void publish_poke() {
 // Short-message overlay trigger. Used both locally (as confirmation
 // after the sender posts /api/msg, persist=false) and on inbound MQTT
 // receive (persist=true — waits for the user's tap to dismiss). Colour
-// is the sender's activity fg so partner instantly reads "this is from
-// kayden" from the hue alone.
+// is the sender's activity fg so the receiver instantly reads "this is
+// from them" from the hue alone.
 static void trigger_message(const char* text, uint8_t effect, uint16_t color, bool persist) {
   if (!text) text = "";
   strncpy(s_msg_text, text, MSG_TEXT_MAX);

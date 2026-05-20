@@ -48,7 +48,7 @@ namespace mqtt_bus {
   void set_on_connect_handler(OnConnectHandler h);
 
   // ----- Topic + identity helpers ----------------------------------------
-  // Build a pair-scoped topic: topic("mood/kayden") → "pair/<PID>/mood/kayden".
+  // Build a pair-scoped topic: topic("value/you") → "pair/<PID>/value/you".
   String topic(const char* suffix);
   const String& pair_id();
   const String& device_id();

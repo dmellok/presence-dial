@@ -198,8 +198,8 @@ def write_index(out_dir: Path, captured: list[tuple[str, Path]]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--host", default="kayden.local",
-        help="device hostname or IP (defaults to kayden.local)",
+        "--host", default="you.local",
+        help="device hostname or IP (defaults to you.local; override per device)",
     )
     parser.add_argument(
         "--out", default=str(OUT_DIR),
